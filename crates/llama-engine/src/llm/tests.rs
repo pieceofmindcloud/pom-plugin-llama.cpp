@@ -1392,6 +1392,56 @@ mod tests {
         assert_eq!(formatted, "<bos><|turn>user\nOi<turn|>\n");
     }
 
+    const INKLING2_TEMPLATE_FIXTURE: &str =
+        include_str!("../../tests/fixtures/chat/inkling2.jinja");
+
+    #[test]
+    fn the_inkling2_template_is_recognized() {
+        assert!(is_inkling_template(INKLING2_TEMPLATE_FIXTURE));
+        assert!(!is_inkling_template(GEMMA4_TEMPLATE_FIXTURE));
+    }
+
+    #[test]
+    fn inkling2_renders_the_model_blocks_and_the_thinking_effort() {
+        let formatted = render_inkling_template(
+            INKLING2_TEMPLATE_FIXTURE,
+            &[
+                ("system", "Seja breve."),
+                ("user", "Oi"),
+                ("assistant", "Olá!"),
+                ("user", "Tudo bem?"),
+            ],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            formatted,
+            "<|message_system|><|content_text|>Seja breve.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+             <|message_user|><|content_text|>Oi<|end_message|>\
+             <|message_model|><|content_text|>Olá!<|end_message|><|content_model_end_sampling|>\
+             <|message_user|><|content_text|>Tudo bem?<|end_message|>"
+        );
+    }
+
+    #[test]
+    fn inkling2_without_thinking_asks_for_effort_zero() {
+        let formatted =
+            render_inkling_template(INKLING2_TEMPLATE_FIXTURE, &[("user", "Oi")], true).unwrap();
+
+        assert!(formatted.starts_with(
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+        ));
+        assert!(formatted.ends_with("<|message_user|><|content_text|>Oi<|end_message|>"));
+    }
+
+    #[test]
+    fn inkling2_refuses_a_drifted_template() {
+        let drifted = INKLING2_TEMPLATE_FIXTURE.replace("<|content_model_end_sampling|>", "");
+        assert!(render_inkling_template(&drifted, &[("user", "Oi")], false).is_err());
+    }
+
     #[test]
     fn generation_stop_matches_a_complete_turn_marker() {
         assert!(token_sequence_ends_with(&[12, 106], &[106]));

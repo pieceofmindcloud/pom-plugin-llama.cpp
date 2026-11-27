@@ -1332,6 +1332,77 @@ pub(super) fn template_marker<'a>(template: &str, marker: &'a str) -> Result<&'a
     }
 }
 
+/// Whether a GGUF chat template is Inkling's (Inkling 1 and 2), detected like
+/// llama.cpp's `is_inkling_template` in `common/parsers/inkling.cpp`.
+pub(super) fn is_inkling_template(template: &str) -> bool {
+    template.contains("<|message_user|>") && template.contains("<|content_image|>")
+}
+
+/// Render the Inkling template for text messages.
+///
+/// `llama_chat_apply_template` knows only its built-in templates and Inkling
+/// is not one of them: llama.cpp renders it through the Jinja engine of
+/// `common`, which this crate does not link. This follows the model's own
+/// template for text messages: one `<role><|content_text|>...<|end_message|>`
+/// block per message, every assistant turn closed by
+/// `<|content_model_end_sampling|>`, and the thinking effort as a system block
+/// before the first non-system message (0 without thinking, the template's
+/// default 0.9 otherwise). The template has no generation prompt: the model
+/// opens its own `<|message_model|>` block. A template without these markers
+/// is refused instead of being guessed.
+pub(super) fn render_inkling_template(
+    template: &str,
+    messages: &[(&str, &str)],
+    no_thinking: bool,
+) -> Result<String> {
+    const END: &str = "<|end_message|>";
+    const EFFORT: &str = "<|message_system|><|content_text|>Thinking effort level: ";
+    for marker in [
+        "<|message_model|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "Thinking effort level: ",
+        "<|content_model_end_sampling|>",
+        END,
+    ] {
+        if !template.contains(marker) {
+            bail!("template Inkling sem o marcador {marker}; renderer não inventado");
+        }
+    }
+    let effort = if no_thinking { "0" } else { "0.9" };
+    let mut out = String::new();
+    let mut effort_emitted = false;
+    for (role, content) in messages {
+        let header = match *role {
+            "user" => "<|message_user|>",
+            "assistant" => "<|message_model|>",
+            "system" => "<|message_system|>",
+            "tool" => "<|message_tool|>",
+            other => bail!("papel de mensagem desconhecido para o template Inkling: {other}"),
+        };
+        if !effort_emitted && *role != "system" {
+            out.push_str(EFFORT);
+            out.push_str(effort);
+            out.push_str(END);
+            effort_emitted = true;
+        }
+        out.push_str(header);
+        out.push_str("<|content_text|>");
+        out.push_str(content);
+        out.push_str(END);
+        if *role == "assistant" {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+    if !effort_emitted {
+        out.push_str(EFFORT);
+        out.push_str(effort);
+        out.push_str(END);
+    }
+    Ok(out)
+}
+
 /// Render the Gemma4 template shape stored in the GGUF.
 ///
 /// llama.cpp's public C helper accepts the Jinja source but has no argument

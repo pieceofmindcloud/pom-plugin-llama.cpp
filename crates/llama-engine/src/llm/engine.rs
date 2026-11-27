@@ -1569,6 +1569,10 @@ impl LlmEngine {
             );
         }
 
+        if let Some(template) = tmpl.as_deref().filter(|t| is_inkling_template(t)) {
+            return render_inkling_template(template, &full_messages, no_thinking);
+        }
+
         // Build the llama_chat_message array.
         let c_msgs: Vec<(CString, CString)> = full_messages
             .iter()
