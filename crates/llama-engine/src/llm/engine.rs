@@ -726,7 +726,7 @@ impl LlmEngine {
             embeddings: cparams.embeddings,
             n_rs_seq: cparams.n_rs_seq,
         };
-        let ctx = unsafe { sys::llama_new_context_with_model(model, cparams) };
+        let ctx = unsafe { sys::llama_init_from_model(model, cparams) };
         if ctx.is_null() {
             bail!(
                 "llama_new_context_with_model failed (n_seq_max={})",

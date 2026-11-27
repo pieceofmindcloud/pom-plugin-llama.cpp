@@ -499,8 +499,8 @@ impl LoadedModel {
         }
 
         let vocab = unsafe { sys::llama_model_get_vocab(model) };
-        let n_embd = unsafe { sys::llama_n_embd(model) } as usize;
-        let n_vocab = unsafe { sys::llama_n_vocab(vocab) } as usize;
+        let n_embd = unsafe { sys::llama_model_n_embd(model) } as usize;
+        let n_vocab = unsafe { sys::llama_vocab_n_tokens(vocab) } as usize;
         let mtp_weights_loaded = load_mtp
             && crate::gguf::has_nextn_tensors(std::path::Path::new(model_path)).unwrap_or(false);
 
