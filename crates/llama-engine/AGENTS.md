@@ -150,7 +150,10 @@ para `120a`). As pontes C/C++ compiladas por `cc` tambem herdam o
   `ple.layers`, que é filtrado e rebaseado. Uma fatia `deepseek41` do meio
   recebe o estado de fronteira com os ids dos tokens (`state_tokens`); o teste
   ignorado `deepseek41_slices_chain_like_the_whole_model` compara fatias
-  encadeadas com o modelo inteiro num modelo real. `kv_budget.rs` - orçamento de bytes do cache KV
+  encadeadas com o modelo inteiro num modelo real. `inkling2` e
+  `inkling2_loop` só permitem a faixa completa: a mistura residual em
+  profundidade depende de estados de camadas anteriores que a fronteira atual
+  do pipeline não transmite. `kv_budget.rs` - orçamento de bytes do cache KV
   por geometria.
 - `kv_cache.rs` - `KvCacheType` (era `node/src/utils/config.rs`; `Config` de
   `node` só o referencia como campo).

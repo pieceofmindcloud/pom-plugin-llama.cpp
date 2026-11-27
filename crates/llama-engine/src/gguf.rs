@@ -1018,6 +1018,33 @@ impl GgufLayout {
     /// layout já contém a tensor table completa, então a checagem é barata e
     /// não toca nos payloads dos tensores.
     pub fn validate_slice_ranges(&self, ranges: &[(u32, u32)]) -> Result<()> {
+        let total_layers = self.layer_count();
+        for &(start, end) in ranges {
+            if start > end || end >= total_layers {
+                bail!("invalid layer range L{start}-{end}");
+            }
+            if let Some(serialized) = &self.serialized {
+                if matches!(
+                    serialized.architecture.as_str(),
+                    "inkling2" | "inkling2_loop"
+                ) && (start != 0 || end + 1 != total_layers)
+                {
+                    bail!(
+                        "slicing of architecture '{}' is unsupported: its cross-layer residual mixer state cannot be carried between pipeline stages; only the complete model is valid",
+                        serialized.architecture
+                    );
+                }
+            }
+            if self.restricted_slice_starts.is_some() && !self.is_valid_slice_start(start) {
+                bail!(
+                    "{} cannot start a slice at L{start}: valid cuts at {:?}",
+                    self.serialized
+                        .as_ref()
+                        .map_or("architecture", |layout| layout.architecture.as_str()),
+                    self.arch_boundaries()
+                );
+            }
+        }
         let Some(serialized) = &self.serialized else {
             return Ok(());
         };
@@ -1026,18 +1053,7 @@ impl GgufLayout {
             .iter()
             .map(|tensor| tensor.name.as_str())
             .collect();
-        let total_layers = self.layer_count();
-        for &(start, end) in ranges {
-            if start > end || end >= total_layers {
-                bail!("invalid layer range L{start}-{end}");
-            }
-            if self.restricted_slice_starts.is_some() && !self.is_valid_slice_start(start) {
-                bail!(
-                    "{} cannot start a slice at L{start}: valid cuts at {:?}",
-                    serialized.architecture,
-                    self.arch_boundaries()
-                );
-            }
+        for &(_, end) in ranges {
             let is_last = end.checked_add(1) == Some(total_layers);
             validate_slice_tensors(&serialized.architecture, &tensor_names, is_last)?;
         }
@@ -1380,6 +1396,9 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
     let mut source_block_count = None;
     let mut layer_selectors: HashMap<String, Vec<u32>> = HashMap::new();
     let mut deepseek41_candidate_source = None;
+    let mut inkling2_loop_core_start = None;
+    let mut inkling2_loop_core_end = None;
+    let mut inkling2_loop_res_block_size = None;
     let mut kv = Vec::with_capacity(n_kv);
     for _ in 0..n_kv {
         let kv_start = r.position()?;
@@ -1445,6 +1464,12 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
         }
         if key.ends_with(".block_count") {
             source_block_count = scalar_u32;
+        }
+        match key.as_str() {
+            "inkling2_loop.loop.start" => inkling2_loop_core_start = scalar_u32,
+            "inkling2_loop.loop.end" => inkling2_loop_core_end = scalar_u32,
+            "inkling2_loop.attn_res_block_size" => inkling2_loop_res_block_size = scalar_u32,
+            _ => {}
         }
         if key.ends_with(".embedding_length") {
             hidden_dim = scalar_u32.unwrap_or(hidden_dim);
@@ -1555,6 +1580,30 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
             deepseek41_candidate_source,
             original_block_count,
         ));
+    }
+    if architecture == "inkling2_loop" {
+        let core_start = inkling2_loop_core_start
+            .ok_or_else(|| anyhow::anyhow!("inkling2_loop.loop.start is missing or invalid"))?;
+        let core_end = inkling2_loop_core_end
+            .ok_or_else(|| anyhow::anyhow!("inkling2_loop.loop.end is missing or invalid"))?;
+        let block_size = inkling2_loop_res_block_size.ok_or_else(|| {
+            anyhow::anyhow!("inkling2_loop.attn_res_block_size is missing or invalid")
+        })?;
+        if block_size == 0
+            || core_start == 0
+            || core_start >= core_end
+            || core_end > original_block_count
+            || core_start % block_size != 0
+            || core_end % block_size != 0
+        {
+            bail!(
+                "inkling2_loop has invalid core [{core_start}, {core_end}) with residual block size {block_size} for {original_block_count} layers"
+            );
+        }
+        layout.restricted_slice_starts = Some(Vec::new());
+    }
+    if architecture == "inkling2" {
+        layout.restricted_slice_starts = Some(Vec::new());
     }
     let arch_prefix = format!("{architecture}.");
     for entry in &kv {
@@ -1762,6 +1811,22 @@ mod tests {
         // A count that does not match the kind change explains nothing.
         layout.start_relative_layer_counts = vec![3];
         assert_eq!(layout.arch_boundaries(), vec![2]);
+    }
+
+    #[test]
+    fn inkling2_architectures_offer_only_the_whole_model_as_a_cut() {
+        let layout = GgufLayout {
+            layer_bytes: vec![100; 24],
+            restricted_slice_starts: Some(Vec::new()),
+            ..Default::default()
+        };
+
+        assert!(layout.arch_boundaries().is_empty());
+        assert_eq!(layout.valid_prefix_end_layers(), vec![23]);
+        assert_eq!(layout.snap_end_layer(0, 11, 24), 23);
+        assert_eq!(layout.snap_end_layer(0, 20, 24), 23);
+        assert!(layout.is_valid_slice_start(0));
+        assert!(!layout.is_valid_slice_start(18));
     }
 
     #[test]
