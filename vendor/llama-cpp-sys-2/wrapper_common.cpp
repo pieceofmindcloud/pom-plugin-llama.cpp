@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common.h"
+#include "chat.h"
 // Cabeçalhos internos: `llama_model` (`tensors_by_name`, `dev_layer`), o
 // `llama-ext.h` de estágio (`llama_get_memory_breakdown`) e o `llama_context`
 // (`get_cparams`, o Flash Attention resolvido). Nada disso está no `llama.h`
@@ -1023,6 +1024,60 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_accept(
         spec->draft_pending = false;
         return LLAMA_RS_STATUS_OK;
     } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+extern "C" llama_rs_status llama_rs_chat_apply_jinja(
+    const struct llama_model * model,
+    const char * chat_template,
+    const char * const * roles,
+    const char * const * contents,
+    size_t n_msg,
+    bool add_generation_prompt,
+    bool enable_thinking,
+    char ** out_prompt,
+    char ** out_think_start,
+    char ** out_think_end,
+    char ** out_error) {
+    if (!model || !out_prompt || !out_think_start || !out_think_end || !out_error ||
+        (n_msg > 0 && (!roles || !contents))) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    *out_prompt = nullptr;
+    *out_think_start = nullptr;
+    *out_think_end = nullptr;
+    *out_error = nullptr;
+    try {
+        auto tmpls = common_chat_templates_init(model, chat_template ? chat_template : "");
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja = true;
+        inputs.add_generation_prompt = add_generation_prompt;
+        inputs.enable_thinking = enable_thinking;
+        for (size_t i = 0; i < n_msg; ++i) {
+            common_chat_msg msg;
+            msg.role = roles[i] ? roles[i] : "";
+            msg.content = contents[i] ? contents[i] : "";
+            inputs.messages.push_back(std::move(msg));
+        }
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const std::string think_end = params.thinking_end_tags.empty() ? "" : params.thinking_end_tags.front();
+        *out_prompt = llama_rs_dup_string(params.prompt.str());
+        *out_think_start = llama_rs_dup_string(params.thinking_start_tag);
+        *out_think_end = llama_rs_dup_string(think_end);
+        if (!*out_prompt || !*out_think_start || !*out_think_end) {
+            llama_rs_string_free(*out_prompt);
+            llama_rs_string_free(*out_think_start);
+            llama_rs_string_free(*out_think_end);
+            *out_prompt = *out_think_start = *out_think_end = nullptr;
+            return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+        }
+        return LLAMA_RS_STATUS_OK;
+    } catch (const std::exception & e) {
+        *out_error = llama_rs_dup_string(e.what());
+        return LLAMA_RS_STATUS_EXCEPTION;
+    } catch (...) {
+        *out_error = llama_rs_dup_string("unknown exception");
         return LLAMA_RS_STATUS_EXCEPTION;
     }
 }

@@ -1644,10 +1644,16 @@ impl LlmEngine {
             out_buf.truncate(written);
             String::from_utf8_lossy(&out_buf).into_owned()
         } else {
-            bail!(
-                "llama_chat_apply_template falhou (rc={n}) para arquitetura {}; renderer explícito indisponível",
-                architecture.as_deref().unwrap_or("desconhecida")
-            );
+            // The built-in list does not know this template: run the GGUF's
+            // own Jinja through llama.cpp's engine, as `llama-server` does.
+            return self
+                .render_chat_jinja(tmpl.as_deref(), &full_messages, add_generation_prompt, no_thinking)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "llama_chat_apply_template falhou (rc={n}) para arquitetura {} e o template Jinja do GGUF também: {error}",
+                        architecture.as_deref().unwrap_or("desconhecida")
+                    )
+                });
         };
 
         if no_thinking {
@@ -1658,6 +1664,73 @@ impl LlmEngine {
             }
         }
         Ok(text)
+    }
+
+    /// Render a chat with llama.cpp's Jinja engine (`common_chat_templates_apply`
+    /// through `llama_rs_chat_apply_jinja`): `template` overrides the model's
+    /// own when given.
+    fn render_chat_jinja(
+        &self,
+        template: Option<&str>,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+        no_thinking: bool,
+    ) -> Result<String> {
+        let template = template
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("template de chat com byte NUL"))?;
+        let owned: Vec<(CString, CString)> = messages
+            .iter()
+            .map(|(role, content)| Ok((CString::new(*role)?, CString::new(*content)?)))
+            .collect::<std::result::Result<_, std::ffi::NulError>>()
+            .map_err(|_| anyhow::anyhow!("mensagem de chat com byte NUL"))?;
+        let roles: Vec<*const std::os::raw::c_char> = owned.iter().map(|(r, _)| r.as_ptr()).collect();
+        let contents: Vec<*const std::os::raw::c_char> =
+            owned.iter().map(|(_, c)| c.as_ptr()).collect();
+
+        let mut prompt = ptr::null_mut();
+        let mut think_start = ptr::null_mut();
+        let mut think_end = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        // SAFETY: the model is alive for `&self`; every pointer passed lives
+        // until the call returns, and each string it hands back is freed with
+        // `llama_rs_string_free` below, the allocator that owns it.
+        let status = unsafe {
+            sys::llama_rs_chat_apply_jinja(
+                self.loaded.model,
+                template.as_ref().map_or(ptr::null(), |t| t.as_ptr()),
+                roles.as_ptr(),
+                contents.as_ptr(),
+                owned.len(),
+                add_generation_prompt,
+                !no_thinking,
+                &mut prompt,
+                &mut think_start,
+                &mut think_end,
+                &mut error,
+            )
+        };
+        let take = |raw: *mut std::os::raw::c_char| -> Option<String> {
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: a NUL-terminated string from `llama_rs_dup_string`.
+            let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+            unsafe { sys::llama_rs_string_free(raw) };
+            Some(text)
+        };
+        let prompt = take(prompt);
+        take(think_start);
+        take(think_end);
+        let error = take(error);
+        match (status, prompt) {
+            (sys::LLAMA_RS_STATUS_OK, Some(prompt)) => Ok(prompt),
+            (status, _) => bail!(
+                "{}",
+                error.unwrap_or_else(|| format!("llama_rs_chat_apply_jinja devolveu {status}"))
+            ),
+        }
     }
 
     // ── Batch decode ─────────────────────────────────────────────────────────

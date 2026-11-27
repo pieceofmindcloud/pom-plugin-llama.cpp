@@ -170,6 +170,27 @@ llama_rs_status llama_rs_mtp_speculative_accept(
     struct llama_rs_mtp_speculative * spec,
     uint16_t n_accepted);
 
+// Render a chat with llama.cpp's Jinja engine (`common_chat_templates_apply`,
+// the one `llama-server` uses), for the templates `llama_chat_apply_template`
+// does not know. `chat_template` overrides the model's own template when it is
+// not NULL or empty. `roles` and `contents` hold `n_msg` messages. On success
+// `out_prompt` holds the prompt, and `out_think_start` / `out_think_end` the
+// tags that open and close the template's thinking block (empty when it has
+// none); on LLAMA_RS_STATUS_EXCEPTION `out_error` says why. The caller owns
+// every string and frees it with `llama_rs_string_free`.
+llama_rs_status llama_rs_chat_apply_jinja(
+    const struct llama_model * model,
+    const char * chat_template,
+    const char * const * roles,
+    const char * const * contents,
+    size_t n_msg,
+    bool add_generation_prompt,
+    bool enable_thinking,
+    char ** out_prompt,
+    char ** out_think_start,
+    char ** out_think_end,
+    char ** out_error);
+
 void llama_rs_string_free(char * ptr);
 
 #ifdef __cplusplus
