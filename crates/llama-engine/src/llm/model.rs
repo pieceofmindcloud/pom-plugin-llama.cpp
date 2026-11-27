@@ -234,6 +234,9 @@ pub struct LlmEngine {
     pub(super) mtp_initial_context_error: Option<String>,
     /// Onde o contexto MTP pronto ficou, medido nos buffers reais.
     pub(super) mtp_allocation: Option<MtpAllocation>,
+    /// The deployment's own Jinja chat template, in place of the GGUF's
+    /// `tokenizer.chat_template`. `None` keeps the GGUF's.
+    pub(super) chat_template_override: Option<String>,
 }
 
 /// Pesos mantidos entre gerações do servidor para que uma reconfiguração de

@@ -841,6 +841,7 @@ impl LlmEngine {
             mtp_unavailable_reason,
             mtp_initial_context_error,
             mtp_allocation,
+            chat_template_override: None,
         })
     }
 
@@ -1533,6 +1534,28 @@ impl LlmEngine {
     /// variable cannot be passed through the current llama.cpp C API. Other
     /// templates must succeed in llama.cpp; a failure is returned rather than
     /// silently changing the model's control tokens.
+    /// Use `template` (the deployment's Jinja chat template) in place of the
+    /// GGUF's, or the GGUF's again with `None` or an empty text. It is
+    /// checked by rendering a short conversation, so a template llama.cpp's
+    /// Jinja engine cannot run is refused here, at load, and not on the
+    /// first chat.
+    pub fn set_chat_template_override(&mut self, template: Option<String>) -> Result<()> {
+        let template = template.filter(|text| !text.trim().is_empty());
+        let previous = std::mem::replace(&mut self.chat_template_override, template);
+        if self.chat_template_override.is_some() {
+            if let Err(error) = self.apply_chat_template(&[("user", "Hi")], true, false) {
+                self.chat_template_override = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The deployment's chat template, when it replaces the GGUF's.
+    pub fn chat_template_override(&self) -> Option<&str> {
+        self.chat_template_override.as_deref()
+    }
+
     pub fn apply_chat_template(
         &self,
         messages: &[(&str, &str)],
@@ -1543,6 +1566,14 @@ impl LlmEngine {
         let full_messages: Vec<(&str, &str)> = std::iter::once(("system", sys_msg))
             .chain(messages.iter().copied())
             .collect();
+
+        if let Some(template) = self.chat_template_override.as_deref() {
+            // The deployment's own template: llama.cpp's Jinja engine renders
+            // it as written, ahead of every built-in or explicit renderer.
+            return self
+                .render_chat_jinja(Some(template), &full_messages, add_generation_prompt, no_thinking)
+                .map_err(|error| anyhow::anyhow!("o template de chat da implantação falhou: {error}"));
+        }
 
         let tmpl = self.chat_template();
         let architecture = self.model_architecture();
