@@ -207,6 +207,8 @@ pub struct LlmEngine {
     pub n_embd_inp: usize,
     pub n_embd_out: usize,
     pub n_vocab: usize,
+    pub(super) residual: Option<ResidualLayout>,
+    pub(super) need_embeddings: bool,
     /// Whether the residual capture callback was successfully installed.
     pub(super) capture_ok: bool,
     /// Alvo e buffer da captura deste contexto. `Box` porque o endereço é
@@ -451,6 +453,8 @@ impl LoadedModel {
     ) -> Result<Arc<Self>> {
         // llama_backend_init is idempotent; call it on every load.
         init_backend()?;
+        let gguf_info = crate::gguf::read_info(std::path::Path::new(model_path))?;
+        let residual = ResidualLayout::from_info(&gguf_info)?;
 
         let path = CString::new(model_path)
             .with_context(|| format!("invalid model path: {model_path}"))?;
@@ -513,6 +517,7 @@ impl LoadedModel {
             n_embd,
             n_vocab,
             mtp_weights_loaded,
+            residual,
         }))
     }
 

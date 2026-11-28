@@ -28,6 +28,10 @@ pub(super) struct CaptureSlot {
     pub(super) postprocess_us: u64,
     pub(super) copy_bytes: u64,
     pub(super) copy_calls: u64,
+    /// Prior residual block states for the current decode, packed as
+    /// `[tokens, n_embd, streams]` without the current-state stream.
+    pub(super) residual_prefix: Vec<f32>,
+    pub(super) residual_prefix_streams: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -129,6 +133,52 @@ pub fn validate_hidden_tensor(
 pub struct CapturedResidual {
     pub values: Vec<f32>,
     pub shape: TensorShape,
+}
+
+pub(super) fn assemble_residual_streams(
+    prefix: &[f32],
+    prefix_streams: usize,
+    block_states: &[Vec<f32>],
+    current: &[f32],
+    n_tokens: usize,
+    n_embd: usize,
+) -> Result<CapturedResidual> {
+    let row_count = n_tokens
+        .checked_mul(n_embd)
+        .ok_or_else(|| anyhow::anyhow!("residual row count overflow"))?;
+    if current.len() != row_count || block_states.iter().any(|state| state.len() != row_count) {
+        bail!("residual has an incomplete block or continuation state");
+    }
+    let expected_prefix = row_count
+        .checked_mul(prefix_streams)
+        .ok_or_else(|| anyhow::anyhow!("residual prefix size overflow"))?;
+    if prefix.len() != expected_prefix {
+        bail!("residual prefix has {} values, expected {expected_prefix}", prefix.len());
+    }
+    let streams = prefix_streams
+        .checked_add(block_states.len())
+        .and_then(|count| count.checked_add(1))
+        .ok_or_else(|| anyhow::anyhow!("residual stream count overflow"))?;
+    let value_count = row_count
+        .checked_mul(streams)
+        .ok_or_else(|| anyhow::anyhow!("residual output size overflow"))?;
+    let mut values = vec![0.0; value_count];
+    for row in 0..row_count {
+        let dest = row * streams;
+        let old = row * prefix_streams;
+        values[dest..dest + prefix_streams]
+            .copy_from_slice(&prefix[old..old + prefix_streams]);
+        let mut stream = prefix_streams;
+        for state in block_states {
+            values[dest + stream] = state[row];
+            stream += 1;
+        }
+        values[dest + stream] = current[row];
+    }
+    Ok(CapturedResidual {
+        values,
+        shape: vec![n_tokens, n_embd, streams],
+    })
 }
 
 pub(super) unsafe extern "C" fn capture_callback(
@@ -622,5 +672,34 @@ pub(super) unsafe fn json_from_wrapper(
             warn!("diagnóstico do llama.cpp veio com JSON inválido: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod residual_stream_tests {
+    use super::*;
+
+    #[test]
+    fn residual_streams_append_to_the_inherited_bank_per_feature() {
+        let captured = assemble_residual_streams(
+            &[10.0, 11.0, 20.0, 21.0], // two rows x two features x one old stream
+            1,
+            &[vec![30.0, 31.0, 40.0, 41.0]],
+            &[50.0, 51.0, 60.0, 61.0],
+            2,
+            2,
+        )
+        .unwrap();
+        assert_eq!(captured.shape, vec![2, 2, 3]);
+        assert_eq!(
+            captured.values,
+            vec![10.0, 30.0, 50.0, 11.0, 31.0, 51.0, 20.0, 40.0, 60.0, 21.0, 41.0, 61.0]
+        );
+    }
+
+    #[test]
+    fn residual_stream_assembly_rejects_incomplete_rows() {
+        assert!(assemble_residual_streams(&[], 1, &[], &[2.0], 1, 1).is_err());
+        assert!(assemble_residual_streams(&[], 0, &[], &[], 1, 1).is_err());
     }
 }

@@ -226,6 +226,7 @@ mod tests {
             n_embd: 1,
             n_vocab: 1,
             mtp_weights_loaded: false,
+            residual: None,
         });
         cache.put(
             "model.gguf",
@@ -264,6 +265,7 @@ mod tests {
             n_embd: 1,
             n_vocab: 1,
             mtp_weights_loaded: false,
+            residual: None,
         });
         cache.put(
             "model.gguf",
@@ -289,6 +291,7 @@ mod tests {
             n_embd: 1,
             n_vocab: 1,
             mtp_weights_loaded: false,
+            residual: None,
         });
         cache.put(
             "model.gguf",
@@ -312,6 +315,7 @@ mod tests {
             n_embd: 1,
             n_vocab: 1,
             mtp_weights_loaded: false,
+            residual: None,
         };
         let companion = LoadedModel {
             model: std::ptr::null_mut(),
@@ -319,6 +323,7 @@ mod tests {
             n_embd: 1,
             n_vocab: 1,
             mtp_weights_loaded: true,
+            residual: None,
         };
 
         let selected = LlmEngine::mtp_model_for_attach(&target, Some(&companion));

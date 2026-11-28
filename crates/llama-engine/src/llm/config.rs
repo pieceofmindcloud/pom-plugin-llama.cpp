@@ -174,6 +174,108 @@ pub(super) fn cache_type_to_ggml(cache_type: KvCacheType) -> sys::ggml_type {
 
 // ── Engine ────────────────────────────────────────────────────────────────────
 
+/// Architectures whose layers mix a bank of earlier residual-block states, so a
+/// pipeline stage must carry the whole bank to the next one, not only the
+/// running hidden state. Add an architecture here once its llama.cpp graph
+/// accepts the bank on input (`pom.start_layer`) and exports its block inputs.
+pub(super) const RESIDUAL_BANK_ARCHITECTURES: &[&str] = &["inkling2", "inkling2_loop"];
+
+/// Residual-bank geometry of a GGUF (global origin, local layer range, and the
+/// loop's per-visit input slots when present).
+#[derive(Debug, Clone)]
+pub(super) struct ResidualLayout {
+    pub(super) start_layer: u32,
+    pub(super) local_layers: u32,
+    pub(super) total_layers: u32,
+    pub(super) block_size: u32,
+    pub(super) loop_core: Option<(u32, u32, u32)>,
+}
+
+impl ResidualLayout {
+    pub(super) fn from_info(info: &crate::gguf::GgufInfo) -> Result<Option<Self>> {
+        let Some(architecture) = info.architecture.as_deref() else {
+            return Ok(None);
+        };
+        if !RESIDUAL_BANK_ARCHITECTURES.contains(&architecture) {
+            return Ok(None);
+        }
+        let local_layers = info
+            .block_count
+            .ok_or_else(|| anyhow::anyhow!("{architecture}.block_count is missing"))?;
+        if local_layers == 0 {
+            bail!("{architecture}.block_count must be positive");
+        }
+        let block_size = info
+            .residual_block_size
+            .filter(|&size| size > 0)
+            .ok_or_else(|| anyhow::anyhow!("{architecture}.attn_res.block_size is missing or zero"))?;
+        let start_layer = info.shard_range.map_or(0, |range| range.0);
+        if start_layer % block_size != 0 {
+            bail!("{architecture} shard starts at L{start_layer}, not a residual-block boundary ({block_size})");
+        }
+        if let Some((start, end)) = info.shard_range {
+            let range_layers = end.checked_sub(start).and_then(|range| range.checked_add(1));
+            if range_layers != Some(local_layers) {
+                bail!("{architecture} shard metadata L{start}-{end} disagrees with {local_layers} local layers");
+            }
+        }
+        let total_layers = info.original_block_count.or(info.block_count).unwrap_or(local_layers);
+        let source_end = start_layer
+            .checked_add(local_layers)
+            .ok_or_else(|| anyhow::anyhow!("{architecture} shard layer range overflows u32"))?;
+        if source_end > total_layers {
+            bail!("{architecture} shard extends beyond its {total_layers}-layer source model");
+        }
+        let loop_core = if architecture == "inkling2_loop" {
+            let (start, end, count) = info
+                .inkling_loop
+                .ok_or_else(|| anyhow::anyhow!("inkling2_loop loop metadata is incomplete"))?;
+            if count == 0
+                || ((start, end, count) != (0, 0, 1)
+                    && (start >= end
+                        || end > local_layers
+                        || start % block_size != 0
+                        || end % block_size != 0))
+            {
+                bail!("inkling2_loop shard has invalid local core [{start}, {end}) with {local_layers} layers");
+            }
+            Some((start, end, count))
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            start_layer,
+            local_layers,
+            total_layers,
+            block_size,
+            loop_core,
+        }))
+    }
+
+    pub(super) fn input_streams(&self) -> usize {
+        (self.start_layer / self.block_size) as usize + 1
+    }
+
+    /// Graph slot containing each residual-block input in this shard's final
+    /// execution pass. Inkling Loop unrolls repeated visits into virtual slots.
+    pub(super) fn block_input_lids(&self) -> Vec<u32> {
+        let (core_start, core_end, passes) = self.loop_core.unwrap_or((0, 0, 1));
+        let core_len = core_end - core_start;
+        (0..self.local_layers)
+            .filter(|local| (self.start_layer + local) % self.block_size == 0)
+            .map(|local| {
+                if core_len > 0 && (core_start..core_end).contains(&local) {
+                    core_start + (passes - 1) * core_len + (local - core_start)
+                } else if local < core_start {
+                    local
+                } else {
+                    core_start + passes * core_len + (local - core_end)
+                }
+            })
+            .collect()
+    }
+}
+
 /// Os pesos, carregados uma vez e compartilhados por todos os contextos.
 ///
 /// Separar isto do contexto é o que torna o paralelismo viável sem duplicar
@@ -190,6 +292,7 @@ pub struct LoadedModel {
     /// `llama_model_n_layer_nextn` only reports metadata and remains positive
     /// when the caller deliberately loaded the target with `load_mtp=false`.
     pub(super) mtp_weights_loaded: bool,
+    pub(super) residual: Option<ResidualLayout>,
 }
 
 // SAFETY: depois da carga o `llama_model` é somente-leitura; é o próprio
@@ -2029,5 +2132,75 @@ mod device_pick_tests {
         assert_eq!(picked_device_indices(&found, &[(GpuVendor::Amd, 0)]), vec![2]);
         assert_eq!(picked_device_indices(&found, &[(GpuVendor::Nvidia, 0)]), vec![0]);
         assert!(picked_device_indices(&found, &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod residual_layout_tests {
+    use super::*;
+
+    fn info(
+        architecture: &str,
+        start: u32,
+        local_layers: u32,
+        total_layers: u32,
+        loop_core: Option<(u32, u32, u32)>,
+    ) -> crate::gguf::GgufInfo {
+        crate::gguf::GgufInfo {
+            architecture: Some(architecture.into()),
+            block_count: Some(local_layers),
+            original_block_count: Some(total_layers),
+            shard_range: Some((start, start + local_layers - 1)),
+            residual_block_size: Some(6),
+            inkling_loop: loop_core,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn input_bank_and_local_capture_slots_follow_global_block_boundaries() {
+        let first = ResidualLayout::from_info(&info("inkling2", 0, 6, 24, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.input_streams(), 1);
+        assert_eq!(first.block_input_lids(), vec![0]);
+
+        let middle = ResidualLayout::from_info(&info("inkling2", 6, 12, 24, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(middle.input_streams(), 2);
+        assert_eq!(middle.block_input_lids(), vec![0, 6]);
+    }
+
+    #[test]
+    fn loop_capture_rejects_zero_passes() {
+        let invalid = info("inkling2_loop", 6, 12, 24, Some((0, 12, 0)));
+        assert!(ResidualLayout::from_info(&invalid).is_err());
+    }
+
+    #[test]
+    fn loop_capture_slots_select_only_the_final_pass() {
+        let core = ResidualLayout::from_info(&info(
+            "inkling2_loop",
+            6,
+            12,
+            24,
+            Some((0, 12, 2)),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(core.input_streams(), 2);
+        assert_eq!(core.block_input_lids(), vec![12, 18]);
+
+        let prefix = ResidualLayout::from_info(&info(
+            "inkling2_loop",
+            0,
+            6,
+            24,
+            Some((0, 0, 1)),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefix.block_input_lids(), vec![0]);
     }
 }

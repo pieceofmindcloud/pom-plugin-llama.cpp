@@ -144,6 +144,10 @@ pub struct GgufInfo {
     pub shard_range: Option<(u32, u32)>,
     /// `<arch>.embedding_length`.
     pub embedding_length: Option<u32>,
+    /// `<arch>.attn_res.block_size` for residual-state transport.
+    pub residual_block_size: Option<u32>,
+    /// Local loop core `[start, end)` and pass count for Inkling 2 Loop shards.
+    pub inkling_loop: Option<(u32, u32, u32)>,
     /// `clip.vision.projection_dim`, the output width expected by the text
     /// model. It is distinct from the vision encoder's embedding length.
     pub projector_projection_dim: Option<u32>,
@@ -589,6 +593,9 @@ pub fn read_info(path: &Path) -> Result<GgufInfo> {
     let mut tp_format: Option<u32> = None;
     let mut tp_size: Option<u32> = None;
     let mut tp_rank: Option<u32> = None;
+    let mut inkling_loop_start = None;
+    let mut inkling_loop_end = None;
+    let mut inkling_loop_count = None;
 
     for _ in 0..n_kv {
         let key = r.string()?;
@@ -645,6 +652,12 @@ pub fn read_info(path: &Path) -> Result<GgufInfo> {
             k if k.ends_with(".embedding_length") => {
                 info.embedding_length = r.value_as_u32(vtype)?
             }
+            k if k.ends_with(".attn_res.block_size") => {
+                info.residual_block_size = r.value_as_u32(vtype)?
+            }
+            "inkling2_loop.loop.start" => inkling_loop_start = r.value_as_u32(vtype)?,
+            "inkling2_loop.loop.end" => inkling_loop_end = r.value_as_u32(vtype)?,
+            "inkling2_loop.loop.count" => inkling_loop_count = r.value_as_u32(vtype)?,
             "clip.vision.projection_dim" => {
                 info.projector_projection_dim = r.value_as_u32(vtype)?
             }
@@ -670,6 +683,11 @@ pub fn read_info(path: &Path) -> Result<GgufInfo> {
 
     if let (Some(s), Some(e)) = (start_layer, end_layer) {
         info.shard_range = Some((s, e));
+    }
+    if let (Some(start), Some(end), Some(count)) =
+        (inkling_loop_start, inkling_loop_end, inkling_loop_count)
+    {
+        info.inkling_loop = Some((start, end, count));
     }
     // Sem os tres, nao ha carimbo: um shard antigo trazia `tp_size`/`tp_rank`
     // mas nenhum `tp_format`, e e exatamente esse arquivo que nao pode passar
@@ -839,6 +857,10 @@ pub struct GgufLayout {
     /// say. `None` leaves the decision to `layer_kinds`; an empty list means the
     /// model has no valid cut and stays whole.
     pub restricted_slice_starts: Option<Vec<u32>>,
+    /// residual block size; every pipeline boundary must align to it.
+    pub residual_block_size: Option<u32>,
+    /// Inkling 2 Loop's physical core in source-layer coordinates.
+    pub inkling_loop_core: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1023,18 +1045,6 @@ impl GgufLayout {
             if start > end || end >= total_layers {
                 bail!("invalid layer range L{start}-{end}");
             }
-            if let Some(serialized) = &self.serialized {
-                if matches!(
-                    serialized.architecture.as_str(),
-                    "inkling2" | "inkling2_loop"
-                ) && (start != 0 || end + 1 != total_layers)
-                {
-                    bail!(
-                        "slicing of architecture '{}' is unsupported: its cross-layer residual mixer state cannot be carried between pipeline stages; only the complete model is valid",
-                        serialized.architecture
-                    );
-                }
-            }
             if self.restricted_slice_starts.is_some() && !self.is_valid_slice_start(start) {
                 bail!(
                     "{} cannot start a slice at L{start}: valid cuts at {:?}",
@@ -1083,6 +1093,16 @@ pub fn required_output_tensors(architecture: &str) -> &'static [&'static str] {
             "output_hc_scale.weight",
         ],
         "deepseek41" => &["token_embd.weight", "output_norm.weight", "output.weight"],
+        // Every Inkling slice loads the embedding norm and the output head
+        // (`inkling2.cpp` creates them without TENSOR_NOT_REQUIRED), and the
+        // last one mixes the residual-block bank with `output_res_query`.
+        "inkling2" | "inkling2_loop" => &[
+            "token_embd.weight",
+            "token_embd_norm.weight",
+            "output_norm.weight",
+            "output.weight",
+            "output_res_query.weight",
+        ],
         _ => &[],
     }
 }
@@ -1399,6 +1419,7 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
     let mut inkling2_loop_core_start = None;
     let mut inkling2_loop_core_end = None;
     let mut inkling2_loop_res_block_size = None;
+    let mut inkling_res_block_size = None;
     let mut kv = Vec::with_capacity(n_kv);
     for _ in 0..n_kv {
         let kv_start = r.position()?;
@@ -1465,10 +1486,13 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
         if key.ends_with(".block_count") {
             source_block_count = scalar_u32;
         }
+        if key.ends_with(".attn_res.block_size") {
+            inkling_res_block_size = scalar_u32;
+        }
         match key.as_str() {
             "inkling2_loop.loop.start" => inkling2_loop_core_start = scalar_u32,
             "inkling2_loop.loop.end" => inkling2_loop_core_end = scalar_u32,
-            "inkling2_loop.attn_res_block_size" => inkling2_loop_res_block_size = scalar_u32,
+            "inkling2_loop.attn_res.block_size" => inkling2_loop_res_block_size = scalar_u32,
             _ => {}
         }
         if key.ends_with(".embedding_length") {
@@ -1587,7 +1611,7 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
         let core_end = inkling2_loop_core_end
             .ok_or_else(|| anyhow::anyhow!("inkling2_loop.loop.end is missing or invalid"))?;
         let block_size = inkling2_loop_res_block_size.ok_or_else(|| {
-            anyhow::anyhow!("inkling2_loop.attn_res_block_size is missing or invalid")
+            anyhow::anyhow!("inkling2_loop.attn_res.block_size is missing or invalid")
         })?;
         if block_size == 0
             || core_start == 0
@@ -1600,10 +1624,30 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
                 "inkling2_loop has invalid core [{core_start}, {core_end}) with residual block size {block_size} for {original_block_count} layers"
             );
         }
-        layout.restricted_slice_starts = Some(Vec::new());
+        layout.residual_block_size = Some(block_size);
+        layout.inkling_loop_core = Some((core_start, core_end));
+        layout.restricted_slice_starts = Some(
+            (1..original_block_count)
+                .filter(|boundary| {
+                    *boundary % block_size == 0
+                        && (*boundary <= core_start || *boundary >= core_end)
+                })
+                .collect(),
+        );
     }
     if architecture == "inkling2" {
-        layout.restricted_slice_starts = Some(Vec::new());
+        let block_size = inkling_res_block_size.ok_or_else(|| {
+            anyhow::anyhow!("inkling2.attn_res.block_size is missing or invalid")
+        })?;
+        if block_size == 0 {
+            bail!("inkling2 has invalid residual block size 0");
+        }
+        layout.residual_block_size = Some(block_size);
+        layout.restricted_slice_starts = Some(
+            (1..original_block_count)
+                .filter(|boundary| *boundary % block_size == 0)
+                .collect(),
+        );
     }
     let arch_prefix = format!("{architecture}.");
     for entry in &kv {
@@ -1754,6 +1798,8 @@ mod tests {
             has_nextn_tensors: false,
             serialized: None,
             restricted_slice_starts: None,
+            residual_block_size: None,
+            inkling_loop_core: None,
         };
         // Middle slice: 2 layers + embedding.
         assert_eq!(layout.slice_bytes(0, 1, false), 250);
@@ -1814,19 +1860,32 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_architectures_offer_only_the_whole_model_as_a_cut() {
-        let layout = GgufLayout {
+    fn inkling_architectures_offer_residual_block_aligned_cuts() {
+        let inkling = GgufLayout {
             layer_bytes: vec![100; 24],
-            restricted_slice_starts: Some(Vec::new()),
+            residual_block_size: Some(6),
+            restricted_slice_starts: Some(vec![6, 12, 18]),
             ..Default::default()
         };
+        assert_eq!(inkling.valid_prefix_end_layers(), vec![5, 11, 17, 23]);
+        assert_eq!(inkling.snap_end_layer(0, 10, 24), 5);
+        assert!(inkling.is_valid_slice_start(12));
+        assert!(!inkling.is_valid_slice_start(13));
+        inkling.validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)]).unwrap();
 
-        assert!(layout.arch_boundaries().is_empty());
-        assert_eq!(layout.valid_prefix_end_layers(), vec![23]);
-        assert_eq!(layout.snap_end_layer(0, 11, 24), 23);
-        assert_eq!(layout.snap_end_layer(0, 20, 24), 23);
-        assert!(layout.is_valid_slice_start(0));
-        assert!(!layout.is_valid_slice_start(18));
+        let looped = GgufLayout {
+            layer_bytes: vec![100; 24],
+            residual_block_size: Some(6),
+            inkling_loop_core: Some((6, 18)),
+            restricted_slice_starts: Some(vec![6, 18]),
+            ..Default::default()
+        };
+        assert_eq!(looped.valid_prefix_end_layers(), vec![5, 17, 23]);
+        assert_eq!(looped.snap_end_layer(0, 11, 24), 5);
+        assert_eq!(looped.snap_end_layer(6, 14, 24), 17);
+        assert!(looped.is_valid_slice_start(18));
+        assert!(!looped.is_valid_slice_start(12));
+        looped.validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)]).unwrap();
     }
 
     #[test]
@@ -2343,7 +2402,7 @@ mod tests {
 
         let error = read_layout(&path).unwrap_err().to_string();
         assert!(error.contains("deepseek4.hash_layer_count"), "{error}");
-        assert!(error.contains("inteiro escalar"), "{error}");
+        assert!(error.contains("scalar integer"), "{error}");
         let _ = std::fs::remove_file(path);
     }
 

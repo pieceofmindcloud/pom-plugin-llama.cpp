@@ -666,8 +666,22 @@ impl LlmEngine {
         if n_embd_inp == 0 {
             bail!("llama_model_n_embd_inp retornou largura vazia");
         }
-        let n_embd_out = unsafe { sys::llama_model_n_embd_out(model) } as usize;
+        let model_n_embd_out = unsafe { sys::llama_model_n_embd_out(model) } as usize;
+        let residual = loaded.residual.clone();
+        let n_embd_out = if let Some(layout) = &residual {
+            n_embd.saturating_mul(layout.input_streams())
+        } else {
+            model_n_embd_out
+        };
         let n_vocab = loaded.n_vocab;
+        if cfg.need_embeddings {
+            if let Some(layout) = &residual {
+                let end = layout.start_layer + layout.local_layers;
+                if end >= layout.total_layers || end % layout.block_size != 0 {
+                    bail!("residual-bank shard ending at L{end} cannot export residual state (source has {} layers, residual block size {})", layout.total_layers, layout.block_size);
+                }
+            }
+        }
 
         // ── Context params ───────────────────────────────────────────────────
         let mut cparams = unsafe { sys::llama_context_default_params() };
@@ -677,7 +691,8 @@ impl LlmEngine {
         cparams.kv_unified = true;
         cparams.offload_kqv = cfg.offload_kqv;
         apply_cache_types(&mut cparams, cfg.cache_type_k, cfg.cache_type_v);
-        cparams.embeddings = generic_embeddings_compatible(cfg.need_embeddings, n_embd, n_embd_out);
+        cparams.embeddings = residual.is_none()
+            && generic_embeddings_compatible(cfg.need_embeddings, n_embd, model_n_embd_out);
         cparams.n_rs_seq = cfg.rs_seq_window;
         cparams.moe_cache_size = moe_cache_bytes(cfg);
         apply_thread_params(&mut cparams, cfg);
@@ -702,8 +717,10 @@ impl LlmEngine {
             postprocess_us: 0,
             copy_bytes: 0,
             copy_calls: 0,
+            residual_prefix: Vec::new(),
+            residual_prefix_streams: 0,
         }));
-        let capture_ok = if cfg.need_embeddings {
+        let capture_ok = if cfg.need_embeddings && residual.is_none() {
             // Target tensor: l_out-<last_layer_index> of this slice.
             let n_layer = unsafe { sys::llama_model_n_layer(model) };
             let tensor_name =
@@ -736,6 +753,22 @@ impl LlmEngine {
 
         // Ensure causal attention is on — needed when embeddings mode is active.
         unsafe { sys::llama_set_causal_attn(ctx, true) };
+
+        if cfg.need_embeddings {
+            if let Some(layout) = &residual {
+                let mut lids = layout.block_input_lids();
+                // A partial residual-bank shard exposes its raw continuation state at
+                // the terminal layer-input slot (whole-model embeddings stay
+                // post-output-norm and unchanged).
+                let n_layer = unsafe { sys::llama_model_n_layer(model) } as u32;
+                lids.push(n_layer);
+                lids.sort_unstable();
+                lids.dedup();
+                for lid in lids {
+                    unsafe { sys::llama_set_embeddings_layer_inp(ctx, lid, true) };
+                }
+            }
+        }
 
         let actual_n_ctx = unsafe { sys::llama_n_ctx(ctx) };
         // Cache unificado: as sequências dividem as mesmas células, então a
@@ -827,6 +860,8 @@ impl LlmEngine {
             n_embd_inp,
             n_embd_out,
             n_vocab,
+            residual,
+            need_embeddings: cfg.need_embeddings,
             capture_ok,
             capture,
             offload_kqv: cfg.offload_kqv,
@@ -1891,6 +1926,7 @@ impl LlmEngine {
             .map_err(|_| anyhow::anyhow!("largura de entrada excede o limite do llama.cpp"))?;
         let has_mrope_positions = entries.iter().any(|entry| entry.mrope_positions.is_some());
         self.reset_capture_slot_with_physical_chunks(layout.total_tokens(), has_mrope_positions);
+        self.set_residual_prefix_batch(entries)?;
         // With M-RoPE every embedding batch needs the four sections, text or
         // image: llama.cpp reads `pos[j * n_tokens + i]` for all four, and a
         // scalar array made it read past the end - garbage rotations on every
@@ -1977,6 +2013,76 @@ impl LlmEngine {
         self.reset_capture_slot_with_physical_chunks(n_tokens, false);
     }
 
+    fn set_residual_prefix(&self, hidden: &[f32], shape: &[usize], n_tokens: usize) -> Result<()> {
+        let Some(layout) = &self.residual else {
+            return Ok(());
+        };
+        if !self.need_embeddings {
+            return Ok(());
+        }
+        let input_streams = layout.input_streams();
+        let prefix_streams = input_streams - 1;
+        let mut capture = self.capture.lock().unwrap();
+        capture.residual_prefix.clear();
+        capture.residual_prefix_streams = prefix_streams;
+        if prefix_streams == 0 {
+            return Ok(());
+        }
+        if shape != [n_tokens, self.n_embd, input_streams] {
+            bail!("residual hidden state shape {:?}, expected [{n_tokens}, {}, {input_streams}]", shape, self.n_embd);
+        }
+        let expected = n_tokens
+            .checked_mul(self.n_embd)
+            .and_then(|values| values.checked_mul(input_streams))
+            .ok_or_else(|| anyhow::anyhow!("residual hidden state size overflow"))?;
+        if hidden.len() != expected {
+            bail!("residual hidden state has {} values, expected {expected}", hidden.len());
+        }
+        capture.residual_prefix.reserve(n_tokens * self.n_embd * prefix_streams);
+        for token in 0..n_tokens {
+            for feature in 0..self.n_embd {
+                let start = (token * self.n_embd + feature) * input_streams;
+                capture
+                    .residual_prefix
+                    .extend_from_slice(&hidden[start..start + prefix_streams]);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_residual_prefix_batch(&self, entries: &[HiddenBatchEntry]) -> Result<()> {
+        let Some(layout) = &self.residual else {
+            return Ok(());
+        };
+        if !self.need_embeddings {
+            return Ok(());
+        }
+        let input_streams = layout.input_streams();
+        let prefix_streams = input_streams - 1;
+        let mut capture = self.capture.lock().unwrap();
+        capture.residual_prefix.clear();
+        capture.residual_prefix_streams = prefix_streams;
+        if prefix_streams == 0 {
+            return Ok(());
+        }
+        let total_tokens = entries.iter().map(|entry| entry.descriptor.tokens).sum::<usize>();
+        capture.residual_prefix.reserve(total_tokens * self.n_embd * prefix_streams);
+        for entry in entries {
+            if entry.shape != [entry.descriptor.tokens, self.n_embd, input_streams] {
+                bail!("residual hidden state shape {:?}, expected [{}, {}, {input_streams}]", entry.shape, entry.descriptor.tokens, self.n_embd);
+            }
+            for token in 0..entry.descriptor.tokens {
+                for feature in 0..self.n_embd {
+                    let start = (token * self.n_embd + feature) * input_streams;
+                    capture
+                        .residual_prefix
+                        .extend_from_slice(&entry.hidden[start..start + prefix_streams]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_capture_slot_with_physical_chunks(
         &self,
         n_tokens: usize,
@@ -1998,6 +2104,8 @@ impl LlmEngine {
         capture.postprocess_us = 0;
         capture.copy_bytes = 0;
         capture.copy_calls = 0;
+        capture.residual_prefix.clear();
+        capture.residual_prefix_streams = 0;
     }
 
     fn record_capture_timings(&self, timings: &mut DecodeTimings) {
@@ -2367,6 +2475,7 @@ impl LlmEngine {
             self.n_embd_out,
             "hidden state",
         )?;
+        self.set_residual_prefix(hidden, shape, n_tokens)?;
         let n = i32::try_from(n_tokens)
             .map_err(|_| anyhow::anyhow!("hidden state excede o limite de tokens do llama.cpp"))?;
         let input_width_i32 = i32::try_from(input_width)
@@ -2484,6 +2593,9 @@ impl LlmEngine {
     ///
     /// Must be called exactly once per decode when `need_embeddings` is true.
     pub fn take_residual(&self, n_tokens: usize) -> Result<CapturedResidual> {
+        if self.residual.is_some() {
+            return self.take_residual_streams(n_tokens);
+        }
         if self.capture_ok {
             let mut capture = self.capture.lock().unwrap();
             let captured = take_captured_residual(&mut capture)?;
@@ -2517,6 +2629,57 @@ impl LlmEngine {
                 shape: vec![n_tokens, self.n_embd],
             })
         }
+    }
+
+    fn take_residual_streams(&self, n_tokens: usize) -> Result<CapturedResidual> {
+        let layout = self.residual.as_ref().expect("residual layout checked");
+        if !self.need_embeddings {
+            bail!("residual requested from a final pipeline stage");
+        }
+        let prefix_streams = (layout.start_layer / layout.block_size) as usize;
+        let prefix = {
+            let mut capture = self.capture.lock().unwrap();
+            if capture.residual_prefix_streams != prefix_streams {
+                bail!("residual prefix has {} streams, expected {prefix_streams}", capture.residual_prefix_streams);
+            }
+            std::mem::take(&mut capture.residual_prefix)
+        };
+        let prefix_values = n_tokens
+            .checked_mul(self.n_embd)
+            .and_then(|count| count.checked_mul(prefix_streams))
+            .ok_or_else(|| anyhow::anyhow!("residual prefix size overflow"))?;
+        if prefix.len() != prefix_values {
+            bail!("residual prefix has {} values, expected {prefix_values}", prefix.len());
+        }
+
+        let mut block_states = Vec::new();
+        for lid in layout.block_input_lids() {
+            let ptr = unsafe { sys::llama_get_embeddings_layer_inp(self.ctx, lid) };
+            if ptr.is_null() {
+                bail!("llama_get_embeddings_layer_inp returned NULL for residual block input {lid}");
+            }
+            let len = n_tokens
+                .checked_mul(self.n_embd)
+                .ok_or_else(|| anyhow::anyhow!("residual block input size overflow"))?;
+            block_states.push(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec());
+        }
+        let final_lid = unsafe { sys::llama_model_n_layer(self.loaded.model) } as u32;
+        let final_ptr = unsafe { sys::llama_get_embeddings_layer_inp(self.ctx, final_lid) };
+        if final_ptr.is_null() {
+            bail!("llama_get_embeddings_layer_inp returned NULL for residual continuation state");
+        }
+        let current_len = n_tokens
+            .checked_mul(self.n_embd)
+            .ok_or_else(|| anyhow::anyhow!("residual continuation size overflow"))?;
+        let current = unsafe { std::slice::from_raw_parts(final_ptr, current_len) };
+        assemble_residual_streams(
+            &prefix,
+            prefix_streams,
+            &block_states,
+            current,
+            n_tokens,
+            self.n_embd,
+        )
     }
 
     // ── Output embeddings (GPU work metering) ────────────────────────────────
