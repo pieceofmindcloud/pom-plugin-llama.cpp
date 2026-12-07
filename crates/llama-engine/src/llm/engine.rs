@@ -1,3 +1,5 @@
+use std::ffi::c_char;
+
 use super::*;
 
 #[derive(Debug)]
@@ -1534,7 +1536,7 @@ impl LlmEngine {
             sys::llama_token_to_piece(
                 self.loaded.vocab,
                 token,
-                buf.as_mut_ptr() as *mut i8,
+                buf.as_mut_ptr().cast(),
                 buf.len() as i32,
                 0,
                 special,
@@ -1657,7 +1659,7 @@ impl LlmEngine {
         let tmpl_ptr = tmpl
             .as_ref()
             .and_then(|s| CString::new(s.as_str()).ok())
-            .map(|c| c.into_raw() as *const i8)
+            .map(|c| c.into_raw() as *const c_char)
             .unwrap_or(ptr::null());
 
         // `llama_chat_apply_template` devolve **sempre** o tamanho completo do
@@ -1675,7 +1677,7 @@ impl LlmEngine {
                 raw_msgs.as_ptr(),
                 raw_msgs.len(),
                 add_generation_prompt,
-                out_buf.as_mut_ptr() as *mut i8,
+                out_buf.as_mut_ptr().cast(),
                 out_buf.len() as i32,
             )
         };
@@ -1687,7 +1689,7 @@ impl LlmEngine {
                     raw_msgs.as_ptr(),
                     raw_msgs.len(),
                     add_generation_prompt,
-                    out_buf.as_mut_ptr() as *mut i8,
+                    out_buf.as_mut_ptr().cast(),
                     out_buf.len() as i32,
                 )
             };
@@ -1695,7 +1697,7 @@ impl LlmEngine {
 
         // Reclaim tmpl_ptr if we allocated one.
         if !tmpl_ptr.is_null() {
-            unsafe { drop(CString::from_raw(tmpl_ptr as *mut i8)) };
+            unsafe { drop(CString::from_raw(tmpl_ptr.cast_mut())) };
         }
 
         let mut text = if n > 0 {
