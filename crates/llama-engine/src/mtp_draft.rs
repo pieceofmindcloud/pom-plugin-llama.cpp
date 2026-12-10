@@ -76,8 +76,7 @@ pub fn ready_draft_path(draft: &Path, target: &Path) -> Result<PathBuf> {
             target.display()
         )));
     }
-    std::fs::rename(&tmp, &output)
-        .with_context(|| format!("publicar {}", output.display()))?;
+    std::fs::rename(&tmp, &output).with_context(|| format!("publicar {}", output.display()))?;
     prune_older_copies(&cache_dir, &stem, &output);
     tracing::info!(
         draft = %draft.display(),
@@ -175,7 +174,10 @@ impl DraftHeader {
             }
         }
         if alignment == 0 || !alignment.is_power_of_two() {
-            bail!("general.alignment={alignment} inválido em {}", path.display());
+            bail!(
+                "general.alignment={alignment} inválido em {}",
+                path.display()
+            );
         }
         let kv_bytes = map[kv_start..reader.pos].to_vec();
         let mut tensors = Vec::with_capacity(tensor_count as usize);
@@ -185,7 +187,9 @@ impl DraftHeader {
             if rank > 8 {
                 bail!("rank {rank} implausível para o tensor {name}");
             }
-            let dims = (0..rank).map(|_| reader.u64()).collect::<Result<Vec<_>>>()?;
+            let dims = (0..rank)
+                .map(|_| reader.u64())
+                .collect::<Result<Vec<_>>>()?;
             let dtype = reader.u32()?;
             let offset = reader.u64()?;
             tensors.push(DraftTensor {
@@ -252,10 +256,20 @@ fn write_completed(header: &DraftHeader, draft: &Path, target: &Path, output: &P
     head.extend_from_slice(&header.kv_count.to_le_bytes());
     head.extend_from_slice(&header.kv_bytes);
     for tensor in &header.tensors {
-        head.extend_from_slice(&tensor_info(&tensor.name, &tensor.dims, tensor.dtype, tensor.offset));
+        head.extend_from_slice(&tensor_info(
+            &tensor.name,
+            &tensor.dims,
+            tensor.dtype,
+            tensor.offset,
+        ));
     }
     for (tensor, offset, _) in &appended {
-        head.extend_from_slice(&tensor_info(&tensor.name, &tensor.dims, tensor.dtype, *offset));
+        head.extend_from_slice(&tensor_info(
+            &tensor.name,
+            &tensor.dims,
+            tensor.dtype,
+            *offset,
+        ));
     }
     head.resize(align_up(head.len() as u64, alignment) as usize, 0);
     out.write_all(&head)?;
@@ -286,7 +300,9 @@ fn write_completed(header: &DraftHeader, draft: &Path, target: &Path, output: &P
 
 fn exact_tensor_bytes(dims: &[u64], dtype: u32) -> Option<u64> {
     let (block_bytes, block_elements) = crate::gguf::ggml_type_info(dtype)?;
-    let elements = dims.iter().try_fold(1u64, |acc, dim| acc.checked_mul(*dim))?;
+    let elements = dims
+        .iter()
+        .try_fold(1u64, |acc, dim| acc.checked_mul(*dim))?;
     (elements % block_elements == 0).then(|| elements / block_elements * block_bytes)
 }
 
@@ -434,7 +450,11 @@ mod tests {
     /// reader does not (it assumes the default 32).
     fn tensor_bytes(path: &Path, name: &str) -> Vec<u8> {
         let header = DraftHeader::read(path).unwrap();
-        let tensor = header.tensors.iter().find(|tensor| tensor.name == name).unwrap();
+        let tensor = header
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .unwrap();
         let start = (header.data_start + tensor.offset) as usize;
         let len = exact_tensor_bytes(&tensor.dims, tensor.dtype).unwrap() as usize;
         std::fs::read(path).unwrap()[start..start + len].to_vec()
@@ -445,8 +465,14 @@ mod tests {
         let dir = temp_dir("complete");
         let draft = dir.join("mtp-complete.gguf");
         let target = dir.join("tail.gguf");
-        std::fs::write(&draft, gguf(32, &[("blk.0.nextn.enorm.weight", 4), ("token_embd.weight", 8)]))
-            .unwrap();
+        std::fs::write(
+            &draft,
+            gguf(
+                32,
+                &[("blk.0.nextn.enorm.weight", 4), ("token_embd.weight", 8)],
+            ),
+        )
+        .unwrap();
         std::fs::write(&target, gguf(32, &[("token_embd.weight", 8)])).unwrap();
 
         assert_eq!(ready_draft_path(&draft, &target).unwrap(), draft);
@@ -459,17 +485,34 @@ mod tests {
         let draft = dir.join("mtp-shared.gguf");
         let target = dir.join("tail.gguf");
         // An odd element count leaves the draft's data unaligned at the end.
-        let draft_bytes = gguf(64, &[("blk.0.nextn.enorm.weight", 5), ("blk.0.nextn.hnorm.weight", 3)]);
+        let draft_bytes = gguf(
+            64,
+            &[
+                ("blk.0.nextn.enorm.weight", 5),
+                ("blk.0.nextn.hnorm.weight", 3),
+            ],
+        );
         std::fs::write(&draft, &draft_bytes).unwrap();
         std::fs::write(
             &target,
-            gguf(32, &[("blk.0.ffn.weight", 6), ("output.weight", 7), ("token_embd.weight", 9)]),
+            gguf(
+                32,
+                &[
+                    ("blk.0.ffn.weight", 6),
+                    ("output.weight", 7),
+                    ("token_embd.weight", 9),
+                ],
+            ),
         )
         .unwrap();
 
         let completed = ready_draft_path(&draft, &target).unwrap();
         assert_eq!(completed.parent().unwrap(), dir.join(CACHE_DIR));
-        assert_eq!(std::fs::read(&draft).unwrap(), draft_bytes, "the draft is never written");
+        assert_eq!(
+            std::fs::read(&draft).unwrap(),
+            draft_bytes,
+            "the draft is never written"
+        );
 
         let names: Vec<_> = DraftHeader::read(&completed)
             .unwrap()
@@ -498,7 +541,10 @@ mod tests {
         // A second load reuses the copy instead of writing it again.
         let modified = std::fs::metadata(&completed).unwrap().modified().unwrap();
         assert_eq!(ready_draft_path(&draft, &target).unwrap(), completed);
-        assert_eq!(std::fs::metadata(&completed).unwrap().modified().unwrap(), modified);
+        assert_eq!(
+            std::fs::metadata(&completed).unwrap().modified().unwrap(),
+            modified
+        );
     }
 
     #[test]
@@ -529,7 +575,10 @@ mod tests {
         let completed = ready_draft_path(Path::new(&draft), Path::new(&target)).unwrap();
         let source = GgufSource::open(&completed).unwrap();
         for name in SHARED_TARGET_TENSORS {
-            assert!(source.tensors().iter().any(|tensor| tensor.name == name), "{name}");
+            assert!(
+                source.tensors().iter().any(|tensor| tensor.name == name),
+                "{name}"
+            );
         }
     }
 }

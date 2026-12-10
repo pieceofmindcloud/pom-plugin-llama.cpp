@@ -24,6 +24,131 @@ pub struct SamplingConfig {
     /// llama.cpp's reasoning budget: how many tokens a thinking block may
     /// take before its end tag is forced. Off while `tokens` is negative.
     pub reasoning: ReasoningBudget,
+    /// Request raw-logit details for generated tokens. `Some(0)` returns the
+    /// selected token's logprob only; values 1..=20 also request top entries.
+    /// The sampler never computes these unless its caller explicitly asks for
+    /// them, so `None` has no inference cost.
+    pub logprobs: Option<u8>,
+    /// Per-token additive bias, applied after repetition penalties and before
+    /// sampling. Biases <= -100 ban the token. Any request with a non-empty
+    /// map must disable MTP/draft acceptance; see [`Self::mtp_drafting_allowed`].
+    pub logit_bias: HashMap<i32, f32>,
+}
+
+impl SamplingConfig {
+    /// MTP drafts are unconditioned proposals and cannot safely enforce a
+    /// request-specific token ban. Callers must avoid drafting whenever bias
+    /// is present, then sample/verify directly against the biased logits.
+    pub fn mtp_drafting_allowed(&self) -> bool {
+        self.logit_bias.is_empty()
+    }
+
+    /// Validate optional logprobs and per-token bias request parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.logprobs.is_some_and(|count| count > 20) {
+            bail!("logprobs must be between 0 and 20");
+        }
+        if self.logit_bias.keys().any(|token_id| *token_id < 0) {
+            bail!("logit_bias token ids must be non-negative");
+        }
+        if self.logit_bias.values().any(|bias| !bias.is_finite()) {
+            bail!("logit_bias values must be finite");
+        }
+        Ok(())
+    }
+}
+
+/// One token and its probability under the raw, unmodified model distribution.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TokenLogprob {
+    pub token_id: i32,
+    pub text: String,
+    /// Natural-log probability computed before temperature, penalties, bias,
+    /// or candidate truncation.
+    pub logprob: f32,
+}
+
+/// Raw probability details for one generated token.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TokenLogprobs {
+    /// The actual generated token and its raw model logprob.
+    pub token: TokenLogprob,
+    /// The `top_logprobs` highest-probability tokens, sorted by probability.
+    pub top_logprobs: Vec<TokenLogprob>,
+}
+
+/// Compute raw-logit natural-log probabilities for a selected token and its
+/// top-K vocabulary candidates. `token_text` renders each candidate token;
+/// callers should invoke this only when logprobs were requested.
+pub fn token_logprobs_from_logits(
+    logits: &[f32],
+    token_id: i32,
+    top_k: u8,
+    mut token_text: impl FnMut(i32) -> String,
+) -> Result<TokenLogprobs> {
+    if top_k > 20 {
+        bail!("top_logprobs must be between 0 and 20");
+    }
+    let selected = usize::try_from(token_id)
+        .ok()
+        .filter(|&id| id < logits.len())
+        .ok_or_else(|| anyhow::anyhow!("selected token id is outside the logits vocabulary"))?;
+    let max = logits
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if max == f32::NEG_INFINITY
+        || logits
+            .iter()
+            .any(|value| value.is_nan() || *value == f32::INFINITY)
+    {
+        bail!("raw logits must contain finite values and no NaN");
+    }
+    let log_sum = logits
+        .iter()
+        .map(|value| {
+            if value.is_finite() {
+                (f64::from(*value) - f64::from(max)).exp()
+            } else {
+                0.0
+            }
+        })
+        .sum::<f64>()
+        .ln();
+    let logprob = |id: usize| {
+        if logits[id] == f32::NEG_INFINITY {
+            f32::NEG_INFINITY
+        } else {
+            (f64::from(logits[id]) - f64::from(max) - log_sum) as f32
+        }
+    };
+    let token = TokenLogprob {
+        token_id,
+        text: token_text(token_id),
+        logprob: logprob(selected),
+    };
+    let mut top_ids = if top_k == 0 {
+        Vec::new()
+    } else {
+        top_k_ids_compact(logits, usize::from(top_k))
+    };
+    top_ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+    let top_logprobs = top_ids
+        .into_iter()
+        .map(|id| {
+            let id = id as i32;
+            TokenLogprob {
+                token_id: id,
+                text: token_text(id),
+                logprob: logprob(id as usize),
+            }
+        })
+        .collect();
+    Ok(TokenLogprobs {
+        token,
+        top_logprobs,
+    })
 }
 
 /// A limit on the tokens of a thinking block. When the block reaches
@@ -106,8 +231,9 @@ pub fn sample_token_within_budget(
     thinking_open_at_start: bool,
 ) -> (i32, SamplingTimings) {
     match forced_reasoning_token(recent, &cfg.reasoning, thinking_open_at_start) {
-        Some(token) => (token, SamplingTimings::default()),
-        None => sample_token_profiled(logits, recent, cfg),
+        Some(token) if !is_token_banned(token, cfg) => (token, SamplingTimings::default()),
+        // Explicit logit bans are absolute, including against a forced tag.
+        _ => sample_token_profiled(logits, recent, cfg),
     }
 }
 
@@ -361,6 +487,11 @@ pub fn sample_token_profiled(
         return (0, timings);
     }
     let kept = sampling_candidates_profiled(logits, recent, cfg, &mut timings);
+    if kept.is_empty() {
+        // No valid token exists (for example, the request banned the whole
+        // vocabulary). Callers must treat this sentinel as an invalid request.
+        return (-1, timings);
+    }
     if cfg.temperature <= 0.0 {
         let selection_started = Instant::now();
         let token = kept[0].0 as i32;
@@ -415,8 +546,22 @@ pub(super) fn sampling_candidates_profiled(
     let adjustments = repetition_adjustments(logits, recent, cfg);
     timings.repetition_penalty_us = repetition_started.elapsed().as_micros() as u64;
 
+    let contains_hard_ban = cfg.logit_bias.values().any(|bias| *bias <= -100.0);
+    if contains_hard_ban
+        && !logits
+            .iter()
+            .enumerate()
+            .any(|(id, _)| adjusted_logit_at(logits, &adjustments, id) != f32::NEG_INFINITY)
+    {
+        return Vec::new();
+    }
     if cfg.temperature <= 0.0 {
-        return vec![(argmax_adjusted(logits, &adjustments) as usize, 1.0)];
+        let selected = adjusted_logits(logits, &adjustments)
+            .filter(|(_, logit)| *logit != f32::NEG_INFINITY)
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(id, _)| id)
+            .unwrap_or(0);
+        return vec![(selected, 1.0)];
     }
 
     // Positive-temperature softmax preserves logit order. Repeated IDs are
@@ -434,6 +579,7 @@ pub(super) fn sampling_candidates_profiled(
             .fold(f32::NEG_INFINITY, f32::max);
         let mut candidates = ids
             .into_iter()
+            .filter(|&id| adjusted_logit_at(logits, &adjustments, id) != f32::NEG_INFINITY)
             .map(|id| {
                 (
                     id,
@@ -466,6 +612,7 @@ pub(super) fn sampling_candidates_profiled(
                 .collect::<Vec<_>>()
         } else {
             adjusted_logits(logits, &adjustments)
+                .filter(|(_, logit)| *logit != f32::NEG_INFINITY)
                 .map(|(id, logit)| (id, ((logit - max_l) / cfg.temperature).exp()))
                 .collect::<Vec<_>>()
         };
@@ -533,12 +680,15 @@ fn repetition_adjustments(
     recent: &[i32],
     cfg: &SamplingConfig,
 ) -> Vec<(usize, f32)> {
-    if !cfg.penalizes() || recent.is_empty() {
+    if (!cfg.penalizes() || recent.is_empty()) && cfg.logit_bias.is_empty() {
         return Vec::new();
     }
 
-    let windowed =
-        cfg.repeat_penalty != 1.0 || cfg.presence_penalty != 0.0 || cfg.frequency_penalty != 0.0;
+    let windowed = cfg.penalizes()
+        && !recent.is_empty()
+        && (cfg.repeat_penalty != 1.0
+            || cfg.presence_penalty != 0.0
+            || cfg.frequency_penalty != 0.0);
     let mut adjusted: std::collections::BTreeMap<usize, f32> = std::collections::BTreeMap::new();
     if windowed {
         for (token, count) in window_counts(recent, cfg) {
@@ -547,12 +697,33 @@ fn repetition_adjustments(
             }
         }
     }
-    for (token, penalty) in dry_penalties(recent, &cfg.dry) {
+    if cfg.dry.multiplier > 0.0 {
+        for (token, penalty) in dry_penalties(recent, &cfg.dry) {
+            if let Some(id) = usize::try_from(token).ok().filter(|&id| id < logits.len()) {
+                *adjusted.entry(id).or_insert(logits[id]) -= penalty;
+            }
+        }
+    }
+    // Bias is applied after the existing penalties. Values at or below -100
+    // are hard bans, represented by -infinity so neither greedy nor sampled
+    // selection can choose them.
+    for (&token, &bias) in &cfg.logit_bias {
         if let Some(id) = usize::try_from(token).ok().filter(|&id| id < logits.len()) {
-            *adjusted.entry(id).or_insert(logits[id]) -= penalty;
+            let value = adjusted.entry(id).or_insert(logits[id]);
+            if bias <= -100.0 {
+                *value = f32::NEG_INFINITY;
+            } else if bias.is_finite() {
+                *value += bias;
+            }
         }
     }
     adjusted.into_iter().collect()
+}
+
+fn is_token_banned(token: i32, cfg: &SamplingConfig) -> bool {
+    cfg.logit_bias
+        .get(&token)
+        .is_some_and(|bias| *bias <= -100.0)
 }
 
 fn adjusted_logit_at(logits: &[f32], adjustments: &[(usize, f32)], id: usize) -> f32 {
@@ -713,6 +884,8 @@ mod sampler_profile_regressions {
             min_p: 0.0,
             dry: Default::default(),
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         }
     }
 
@@ -721,6 +894,76 @@ mod sampler_profile_regressions {
             .into_iter()
             .map(|(id, _)| id)
             .collect()
+    }
+
+    #[test]
+    fn raw_logprobs_match_a_straightforward_f64_log_softmax_reference() {
+        let logits = [0.25_f32, 2.0, -1.5, 0.5];
+        let selected = 0_i32;
+        let result = token_logprobs_from_logits(&logits, selected, 2, |id| format!("t{id}"))
+            .expect("valid raw logits");
+        let max = logits
+            .iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let log_sum = logits
+            .iter()
+            .map(|value| (f64::from(*value) - max).exp())
+            .sum::<f64>()
+            .ln();
+        let reference = (f64::from(logits[selected as usize]) - max - log_sum) as f32;
+
+        assert!((result.token.logprob - reference).abs() < 1e-7);
+        assert_eq!(
+            result.token,
+            TokenLogprob {
+                token_id: selected,
+                text: "t0".into(),
+                logprob: reference,
+            }
+        );
+        assert_eq!(
+            result
+                .top_logprobs
+                .iter()
+                .map(|entry| entry.token_id)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        for entry in &result.top_logprobs {
+            let reference = (f64::from(logits[entry.token_id as usize]) - max - log_sum) as f32;
+            assert!((entry.logprob - reference).abs() < 1e-7);
+        }
+        assert!(token_logprobs_from_logits(&logits, selected, 21, |_| String::new()).is_err());
+    }
+
+    #[test]
+    fn hard_logit_bias_bans_tokens_in_greedy_and_sampled_modes() {
+        let logits = [100.0, 2.0, 1.0];
+        let mut greedy = cfg(0.0, 0, 1.0);
+        greedy.logit_bias.insert(0, -100.0);
+        assert_eq!(sample_token(&logits, &[], &greedy), 1);
+
+        let mut sampled = cfg(1.0, 0, 1.0);
+        sampled.logit_bias.insert(0, -1000.0);
+        for _ in 0..64 {
+            assert_ne!(sample_token(&logits, &[], &sampled), 0);
+        }
+        sampled.logit_bias.extend([(1, -100.0), (2, -100.0)]);
+        assert_eq!(sample_token(&logits, &[], &sampled), -1);
+        assert!(!sampled.mtp_drafting_allowed());
+        assert!(cfg(1.0, 0, 1.0).mtp_drafting_allowed());
+    }
+
+    #[test]
+    fn additive_logit_bias_applies_after_other_sampling_adjustments() {
+        let mut config = cfg(0.0, 0, 1.0);
+        config.logit_bias.insert(2, 10.0);
+        assert_eq!(sample_token(&[3.0, 2.0, 1.0], &[], &config), 2);
+        assert!(config.validate().is_ok());
+        config.logit_bias.insert(1, f32::NAN);
+        assert!(config.validate().is_err());
     }
 
     fn legacy_top_k_ids(logits: &[f32], top_k: i32) -> Vec<usize> {
@@ -834,6 +1077,8 @@ mod sampler_profile_regressions {
             min_p: 0.0,
             dry: Default::default(),
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         };
         let cases = [
             ("top_k_enabled", cfg(0.7, 40, 1.0), &[][..]),
@@ -959,6 +1204,8 @@ mod sampler_profile_regressions {
             min_p: 0.0,
             dry: Default::default(),
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         };
 
         let expected = legacy_sampling_candidates_profiled(
@@ -996,6 +1243,8 @@ mod sampler_profile_regressions {
             min_p: 0.0,
             dry: Default::default(),
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         };
         // Token 9 is outside the window of four; token 1 appears twice in it.
         let recent = [9, 1, 2, 1, 3];
@@ -1124,6 +1373,12 @@ mod sampler_profile_regressions {
             sample_token_within_budget(&logits, &[100], &cfg, false).0,
             0
         );
+        cfg.logit_bias.insert(200, -100.0);
+        assert_eq!(
+            sample_token_within_budget(&logits, &[100, 5], &cfg, false).0,
+            0,
+            "an explicit bias ban overrides a forced reasoning tag"
+        );
     }
 
     fn dry(multiplier: f32, breakers: &[i32]) -> SamplingConfig {
@@ -1142,6 +1397,8 @@ mod sampler_profile_regressions {
                 ..DrySampling::default()
             },
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         }
     }
 
@@ -1216,6 +1473,8 @@ mod sampler_profile_regressions {
             min_p: 0.2,
             dry: Default::default(),
             reasoning: Default::default(),
+            logprobs: None,
+            logit_bias: HashMap::new(),
         };
         // Probabilities about 0.705, 0.259, 0.035: the last is under 20% of
         // the first.

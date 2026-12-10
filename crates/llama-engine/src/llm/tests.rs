@@ -228,23 +228,10 @@ mod tests {
             mtp_weights_loaded: false,
             residual: None,
         });
-        cache.put(
-            "model.gguf",
-            loaded.clone(),
-            true,
-            7,
-            false,
-            false,
-        );
+        cache.put("model.gguf", loaded.clone(), true, 7, false, false);
 
-        let first = cache
-            .get("model.gguf", false, false)
-            .unwrap()
-            .loaded;
-        let second = cache
-            .get("model.gguf", false, false)
-            .unwrap()
-            .loaded;
+        let first = cache.get("model.gguf", false, false).unwrap().loaded;
+        let second = cache.get("model.gguf", false, false).unwrap().loaded;
         assert!(Arc::ptr_eq(&first, &second));
         assert!(cache.get("model.gguf", false, true).is_none());
         assert!(cache.get("other.gguf", false, false).is_none());
@@ -267,14 +254,7 @@ mod tests {
             mtp_weights_loaded: false,
             residual: None,
         });
-        cache.put(
-            "model.gguf",
-            loaded.clone(),
-            true,
-            7,
-            false,
-            true,
-        );
+        cache.put("model.gguf", loaded.clone(), true, 7, false, true);
 
         assert!(cache.clear_mtp_fallback());
         assert!(cache.get("model.gguf", true, true).is_none());
@@ -293,14 +273,7 @@ mod tests {
             mtp_weights_loaded: false,
             residual: None,
         });
-        cache.put(
-            "model.gguf",
-            loaded.clone(),
-            true,
-            7,
-            false,
-            false,
-        );
+        cache.put("model.gguf", loaded.clone(), true, 7, false, false);
 
         assert!(cache.get("model.gguf", true, false).is_none());
         assert!(cache.clear_mtp_fallback());
@@ -349,6 +322,8 @@ mod tests {
                 min_p: 0.0,
                 dry: Default::default(),
                 reasoning: Default::default(),
+                logprobs: None,
+                logit_bias: HashMap::new(),
             }
         }
 

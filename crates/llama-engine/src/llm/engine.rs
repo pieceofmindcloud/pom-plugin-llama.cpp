@@ -172,11 +172,7 @@ impl LlmEngine {
         let mtp_weights_required = cfg.mtp
             && crate::gguf::has_nextn_tensors(std::path::Path::new(model_path)).unwrap_or(true);
         if reuse_weights {
-            if let Some(cached) = cache.get(
-                model_path,
-                mtp_weights_required,
-                false,
-            ) {
+            if let Some(cached) = cache.get(model_path, mtp_weights_required, false) {
                 tracing::info!(
                     model = %model_path,
                     "reutilizando pesos carregados; reconstruindo apenas o contexto"
@@ -922,6 +918,25 @@ impl LlmEngine {
         }
     }
 
+    /// Draft only when the request's sampling policy permits speculative
+    /// proposals. Logit bias disables MTP because draft tokens do not encode
+    /// that request-specific distribution and could otherwise accept a banned
+    /// token. Unbiased requests retain the normal MTP path.
+    pub fn mtp_draft_with_sampling(
+        &mut self,
+        id_last: i32,
+        n_past: u32,
+        seq_id: u32,
+        k: u32,
+        p_min: f32,
+        sampling: &SamplingConfig,
+    ) -> Vec<i32> {
+        if !sampling.mtp_drafting_allowed() {
+            return Vec::new();
+        }
+        self.mtp_draft(id_last, n_past, seq_id, k, p_min)
+    }
+
     /// Diz à cabeça quantos tokens **do rascunho** a verificação aceitou.
     pub fn mtp_accept(&mut self, accepted: usize) {
         if let Some(d) = self.mtp.as_mut() {
@@ -1549,6 +1564,26 @@ impl LlmEngine {
         buf
     }
 
+    /// Render one token id as text, including special-token spellings.
+    /// Streaming callers should prefer `token_to_piece_bytes` plus
+    /// [`Utf8Assembler`] so a multi-byte codepoint split between token pieces
+    /// is not replaced prematurely.
+    pub fn token_to_text(&self, token: i32) -> String {
+        String::from_utf8_lossy(&self.token_to_piece_bytes(token, true)).into_owned()
+    }
+
+    /// Detokenize a complete sequence, retaining special tokens and assembling
+    /// UTF-8 across piece boundaries.
+    pub fn detokenize(&self, tokens: &[i32]) -> String {
+        let mut assembler = Utf8Assembler::new();
+        let mut text = String::new();
+        for &token in tokens {
+            text.push_str(&assembler.feed(&self.token_to_piece_bytes(token, true)));
+        }
+        text.push_str(&assembler.flush());
+        text
+    }
+
     // ── Chat template ─────────────────────────────────────────────────────────
 
     /// The `tokenizer.chat_template` from the model's GGUF metadata, or None.
@@ -1608,8 +1643,15 @@ impl LlmEngine {
             // The deployment's own template: llama.cpp's Jinja engine renders
             // it as written, ahead of every built-in or explicit renderer.
             return self
-                .render_chat_jinja(Some(template), &full_messages, add_generation_prompt, no_thinking)
-                .map_err(|error| anyhow::anyhow!("o template de chat da implantação falhou: {error}"));
+                .render_chat_jinja(
+                    Some(template),
+                    &full_messages,
+                    add_generation_prompt,
+                    no_thinking,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("o template de chat da implantação falhou: {error}")
+                });
         }
 
         let tmpl = self.chat_template();
@@ -1753,7 +1795,8 @@ impl LlmEngine {
             .map(|(role, content)| Ok((CString::new(*role)?, CString::new(*content)?)))
             .collect::<std::result::Result<_, std::ffi::NulError>>()
             .map_err(|_| anyhow::anyhow!("mensagem de chat com byte NUL"))?;
-        let roles: Vec<*const std::os::raw::c_char> = owned.iter().map(|(r, _)| r.as_ptr()).collect();
+        let roles: Vec<*const std::os::raw::c_char> =
+            owned.iter().map(|(r, _)| r.as_ptr()).collect();
         let contents: Vec<*const std::os::raw::c_char> =
             owned.iter().map(|(_, c)| c.as_ptr()).collect();
 
@@ -1784,7 +1827,9 @@ impl LlmEngine {
                 return None;
             }
             // SAFETY: a NUL-terminated string from `llama_rs_dup_string`.
-            let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+            let text = unsafe { CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned();
             unsafe { sys::llama_rs_string_free(raw) };
             Some(text)
         };
@@ -2031,16 +2076,25 @@ impl LlmEngine {
             return Ok(());
         }
         if shape != [n_tokens, self.n_embd, input_streams] {
-            bail!("residual hidden state shape {:?}, expected [{n_tokens}, {}, {input_streams}]", shape, self.n_embd);
+            bail!(
+                "residual hidden state shape {:?}, expected [{n_tokens}, {}, {input_streams}]",
+                shape,
+                self.n_embd
+            );
         }
         let expected = n_tokens
             .checked_mul(self.n_embd)
             .and_then(|values| values.checked_mul(input_streams))
             .ok_or_else(|| anyhow::anyhow!("residual hidden state size overflow"))?;
         if hidden.len() != expected {
-            bail!("residual hidden state has {} values, expected {expected}", hidden.len());
+            bail!(
+                "residual hidden state has {} values, expected {expected}",
+                hidden.len()
+            );
         }
-        capture.residual_prefix.reserve(n_tokens * self.n_embd * prefix_streams);
+        capture
+            .residual_prefix
+            .reserve(n_tokens * self.n_embd * prefix_streams);
         for token in 0..n_tokens {
             for feature in 0..self.n_embd {
                 let start = (token * self.n_embd + feature) * input_streams;
@@ -2067,11 +2121,21 @@ impl LlmEngine {
         if prefix_streams == 0 {
             return Ok(());
         }
-        let total_tokens = entries.iter().map(|entry| entry.descriptor.tokens).sum::<usize>();
-        capture.residual_prefix.reserve(total_tokens * self.n_embd * prefix_streams);
+        let total_tokens = entries
+            .iter()
+            .map(|entry| entry.descriptor.tokens)
+            .sum::<usize>();
+        capture
+            .residual_prefix
+            .reserve(total_tokens * self.n_embd * prefix_streams);
         for entry in entries {
             if entry.shape != [entry.descriptor.tokens, self.n_embd, input_streams] {
-                bail!("residual hidden state shape {:?}, expected [{}, {}, {input_streams}]", entry.shape, entry.descriptor.tokens, self.n_embd);
+                bail!(
+                    "residual hidden state shape {:?}, expected [{}, {}, {input_streams}]",
+                    entry.shape,
+                    entry.descriptor.tokens,
+                    self.n_embd
+                );
             }
             for token in 0..entry.descriptor.tokens {
                 for feature in 0..self.n_embd {
@@ -2642,7 +2706,10 @@ impl LlmEngine {
         let prefix = {
             let mut capture = self.capture.lock().unwrap();
             if capture.residual_prefix_streams != prefix_streams {
-                bail!("residual prefix has {} streams, expected {prefix_streams}", capture.residual_prefix_streams);
+                bail!(
+                    "residual prefix has {} streams, expected {prefix_streams}",
+                    capture.residual_prefix_streams
+                );
             }
             std::mem::take(&mut capture.residual_prefix)
         };
@@ -2651,14 +2718,19 @@ impl LlmEngine {
             .and_then(|count| count.checked_mul(prefix_streams))
             .ok_or_else(|| anyhow::anyhow!("residual prefix size overflow"))?;
         if prefix.len() != prefix_values {
-            bail!("residual prefix has {} values, expected {prefix_values}", prefix.len());
+            bail!(
+                "residual prefix has {} values, expected {prefix_values}",
+                prefix.len()
+            );
         }
 
         let mut block_states = Vec::new();
         for lid in layout.block_input_lids() {
             let ptr = unsafe { sys::llama_get_embeddings_layer_inp(self.ctx, lid) };
             if ptr.is_null() {
-                bail!("llama_get_embeddings_layer_inp returned NULL for residual block input {lid}");
+                bail!(
+                    "llama_get_embeddings_layer_inp returned NULL for residual block input {lid}"
+                );
             }
             let len = n_tokens
                 .checked_mul(self.n_embd)
@@ -2731,6 +2803,20 @@ impl LlmEngine {
             return &[];
         }
         unsafe { std::slice::from_raw_parts(ptr, self.n_vocab) }
+    }
+
+    /// Return raw-logit probabilities for a generated token at a decode row.
+    /// The logits are read before temperature, penalties, logit bias, or
+    /// candidate truncation; callers should only invoke this when requested.
+    pub fn token_logprobs(
+        &self,
+        logits_index: i32,
+        token_id: i32,
+        top_k: u8,
+    ) -> Result<TokenLogprobs> {
+        token_logprobs_from_logits(self.logits_ith(logits_index), token_id, top_k, |id| {
+            self.token_to_text(id)
+        })
     }
 
     // ── KV cache management ───────────────────────────────────────────────────

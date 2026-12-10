@@ -153,7 +153,10 @@ pub(super) fn assemble_residual_streams(
         .checked_mul(prefix_streams)
         .ok_or_else(|| anyhow::anyhow!("residual prefix size overflow"))?;
     if prefix.len() != expected_prefix {
-        bail!("residual prefix has {} values, expected {expected_prefix}", prefix.len());
+        bail!(
+            "residual prefix has {} values, expected {expected_prefix}",
+            prefix.len()
+        );
     }
     let streams = prefix_streams
         .checked_add(block_states.len())
@@ -166,8 +169,7 @@ pub(super) fn assemble_residual_streams(
     for row in 0..row_count {
         let dest = row * streams;
         let old = row * prefix_streams;
-        values[dest..dest + prefix_streams]
-            .copy_from_slice(&prefix[old..old + prefix_streams]);
+        values[dest..dest + prefix_streams].copy_from_slice(&prefix[old..old + prefix_streams]);
         let mut stream = prefix_streams;
         for state in block_states {
             values[dest + stream] = state[row];

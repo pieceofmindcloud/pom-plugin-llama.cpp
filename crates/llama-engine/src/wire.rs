@@ -1612,6 +1612,44 @@ mod tests {
     }
 
     #[test]
+    fn optional_token_logprobs_round_trip_and_older_metadata_stays_valid() {
+        let legacy = sample_batch();
+        let legacy_decoded = decode_batch(&encode_batch(&legacy).unwrap()).unwrap();
+        assert_eq!(legacy_decoded, legacy);
+        assert!(legacy_decoded
+            .items
+            .iter()
+            .all(|item| item.meta.get("logprob").is_none()));
+
+        let mut with_logprobs = sample_batch();
+        let details = crate::llm::TokenLogprobs {
+            token: crate::llm::TokenLogprob {
+                token_id: 7,
+                text: "hello".into(),
+                logprob: -0.25,
+            },
+            top_logprobs: vec![
+                crate::llm::TokenLogprob {
+                    token_id: 7,
+                    text: "hello".into(),
+                    logprob: -0.25,
+                },
+                crate::llm::TokenLogprob {
+                    token_id: 8,
+                    text: " world".into(),
+                    logprob: -1.25,
+                },
+            ],
+        };
+        with_logprobs.items[1].meta["logprob"] = serde_json::json!(details.token.logprob);
+        with_logprobs.items[1].meta["top_logprobs"] =
+            serde_json::to_value(details.top_logprobs).unwrap();
+        let decoded = decode_batch(&encode_batch(&with_logprobs).unwrap()).unwrap();
+        assert_eq!(decoded.items[1].meta, with_logprobs.items[1].meta);
+        assert_eq!(decoded.items[0].meta, with_logprobs.items[0].meta);
+    }
+
+    #[test]
     fn single_item_batch_is_accepted_by_the_rolling_upgrade_adapter() {
         let meta = serde_json::json!({
             "session_id": "session-single",

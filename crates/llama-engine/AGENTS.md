@@ -47,7 +47,14 @@ para `120a`). As pontes C/C++ compiladas por `cc` tambem herdam o
   dispositivo e transferências já enfileirados. `llm/sampling.rs` representa a
   penalidade como overrides esparsos, usa índices `u32` no seletor de `top_k`
   para vocabulários usuais e não materializa um vetor de IDs quando `top_k` não
-  restringe a distribuição.
+  restringe a distribuição. `SamplingConfig.logprobs` deixa a coleta de
+  logprobs brutos opt-in; `token_logprobs_from_logits`/`LlmEngine::token_logprobs`
+  reportam log-softmax natural dos logits antes das transformações do sampler.
+  `logit_bias` é aplicado após penalidades e `<= -100` bane tokens. Como drafts
+  MTP não incorporam esse viés, consumidores devem chamar
+  `mtp_draft_with_sampling` (ou conferir `mtp_drafting_allowed`) para desativar
+  drafts em requests com `logit_bias`; metadata JSON opcional de logprobs
+  permanece compatível com peers antigos.
 - `mtp.rs` (+ `llama_mtp_shim.cpp`) - predição multi-token pelo bloco `nextn`;
   a lista de arquiteturas MTP aceitas é gerada em build por `build/mtp_arch.rs`.
   O `build.rs` lê o mesmo checkout preparado pelo `llama-cpp-sys-2`, recebido

@@ -76,7 +76,9 @@ impl VisionContext {
         // every request fit in what was reserved below.
         params.image_max_tokens = VISION_MAX_IMAGE_TOKENS;
         if params.use_gpu {
-            let weights = std::fs::metadata(mmproj_path).map(|meta| meta.len()).unwrap_or(0);
+            let weights = std::fs::metadata(mmproj_path)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             let need = vision_reserve_bytes(weights);
             let devices = gpu_devices_with_free_memory(cfg);
             match choose_vision_device(&devices, need) {
@@ -126,7 +128,9 @@ const VISION_MAX_IMAGE_TOKENS: i32 = 1024;
 const VISION_COMPUTE_RESERVE_BYTES: u64 = 1536 * MIB;
 
 fn vision_reserve_bytes(weights: u64) -> u64 {
-    weights.saturating_add(weights / 10).saturating_add(VISION_COMPUTE_RESERVE_BYTES)
+    weights
+        .saturating_add(weights / 10)
+        .saturating_add(VISION_COMPUTE_RESERVE_BYTES)
 }
 
 /// The GPU with the most free memory that still fits `need`, measured after
@@ -176,10 +180,16 @@ mod vision_device_tests {
         let need = vision_reserve_bytes(900 * MIB);
         assert_eq!(need, 900 * MIB + 90 * MIB + 1536 * MIB);
         // A full first GPU and a second one with room: the second.
-        let devices = vec![((), 600 * MIB, "CUDA0".to_string()), ((), 6000 * MIB, "Vulkan0".to_string())];
+        let devices = vec![
+            ((), 600 * MIB, "CUDA0".to_string()),
+            ((), 6000 * MIB, "Vulkan0".to_string()),
+        ];
         assert_eq!(choose_vision_device(&devices, need), Some(1));
         // Both with room: the one with more.
-        let devices = vec![((), 9000 * MIB, "CUDA0".to_string()), ((), 6000 * MIB, "CUDA1".to_string())];
+        let devices = vec![
+            ((), 9000 * MIB, "CUDA0".to_string()),
+            ((), 6000 * MIB, "CUDA1".to_string()),
+        ];
         assert_eq!(choose_vision_device(&devices, need), Some(0));
         // None with room: the CPU.
         let devices = vec![((), 600 * MIB, "CUDA0".to_string())];
@@ -480,20 +490,21 @@ impl LoadedModel {
         // `--cpu-moe`: every routed expert to the CPU buffer. The fit is off in
         // this mode (`fit_can_adjust_layers`), so the plan carries no overrides
         // of its own; the vector lives until the load below consumes it.
-        let experts_in_ram = if plan.config.moe_experts_in_ram && plan.tensor_buft_overrides.is_empty() {
-            vec![
-                sys::llama_model_tensor_buft_override {
-                    pattern: MOE_EXPERTS_PATTERN.as_ptr(),
-                    buft: unsafe { sys::ggml_backend_cpu_buffer_type() },
-                },
-                sys::llama_model_tensor_buft_override {
-                    pattern: ptr::null(),
-                    buft: ptr::null_mut(),
-                },
-            ]
-        } else {
-            Vec::new()
-        };
+        let experts_in_ram =
+            if plan.config.moe_experts_in_ram && plan.tensor_buft_overrides.is_empty() {
+                vec![
+                    sys::llama_model_tensor_buft_override {
+                        pattern: MOE_EXPERTS_PATTERN.as_ptr(),
+                        buft: unsafe { sys::ggml_backend_cpu_buffer_type() },
+                    },
+                    sys::llama_model_tensor_buft_override {
+                        pattern: ptr::null(),
+                        buft: ptr::null_mut(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
         if !plan.tensor_buft_overrides.is_empty() {
             mparams.tensor_buft_overrides = plan.tensor_buft_overrides.as_ptr();
         } else if !experts_in_ram.is_empty() {
@@ -639,7 +650,10 @@ mod mtp_draft_tests {
         };
         let cfg = draft_cfg(&draft);
         let raw = LoadedModel::load_mtp_draft_cpu(&draft, &cfg);
-        assert!(raw.is_err(), "the shared draft alone should miss token_embd");
+        assert!(
+            raw.is_err(),
+            "the shared draft alone should miss token_embd"
+        );
 
         let ready = crate::mtp_draft::ready_draft_path(
             std::path::Path::new(&draft),

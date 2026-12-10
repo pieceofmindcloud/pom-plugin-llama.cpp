@@ -1636,9 +1636,8 @@ pub fn read_layout(path: &Path) -> Result<GgufLayout> {
         );
     }
     if architecture == "inkling2" {
-        let block_size = inkling_res_block_size.ok_or_else(|| {
-            anyhow::anyhow!("inkling2.attn_res.block_size is missing or invalid")
-        })?;
+        let block_size = inkling_res_block_size
+            .ok_or_else(|| anyhow::anyhow!("inkling2.attn_res.block_size is missing or invalid"))?;
         if block_size == 0 {
             bail!("inkling2 has invalid residual block size 0");
         }
@@ -1871,7 +1870,9 @@ mod tests {
         assert_eq!(inkling.snap_end_layer(0, 10, 24), 5);
         assert!(inkling.is_valid_slice_start(12));
         assert!(!inkling.is_valid_slice_start(13));
-        inkling.validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)]).unwrap();
+        inkling
+            .validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)])
+            .unwrap();
 
         let looped = GgufLayout {
             layer_bytes: vec![100; 24],
@@ -1885,7 +1886,9 @@ mod tests {
         assert_eq!(looped.snap_end_layer(6, 14, 24), 17);
         assert!(looped.is_valid_slice_start(18));
         assert!(!looped.is_valid_slice_start(12));
-        looped.validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)]).unwrap();
+        looped
+            .validate_slice_ranges(&[(0, 5), (6, 17), (18, 23)])
+            .unwrap();
     }
 
     #[test]

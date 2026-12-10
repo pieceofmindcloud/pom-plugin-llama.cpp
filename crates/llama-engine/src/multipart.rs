@@ -704,13 +704,22 @@ mod tests {
     fn unpadded_header(no: u16, total_tensor_count: u64) -> Vec<u8> {
         let mut out = header(no, total_tensor_count, &[]);
         // the last field written is split.tensors.count (u64); everything after it is padding
-        let end = 4 + 4 + 8 + 8
+        let end = 4
+            + 4
+            + 8
+            + 8
             + [("split.count"), ("split.no")]
                 .iter()
                 .map(|key| 8 + key.len() + 4 + 2)
                 .sum::<usize>()
-            + 8 + "split.tensors.count".len() + 4 + 8;
-        assert!(end % ALIGN != 0, "the test needs a header that is not already aligned");
+            + 8
+            + "split.tensors.count".len()
+            + 4
+            + 8;
+        assert!(
+            end % ALIGN != 0,
+            "the test needs a header that is not already aligned"
+        );
         out.truncate(end);
         out
     }

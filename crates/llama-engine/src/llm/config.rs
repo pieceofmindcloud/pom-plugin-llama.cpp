@@ -208,18 +208,25 @@ impl ResidualLayout {
         let block_size = info
             .residual_block_size
             .filter(|&size| size > 0)
-            .ok_or_else(|| anyhow::anyhow!("{architecture}.attn_res.block_size is missing or zero"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("{architecture}.attn_res.block_size is missing or zero")
+            })?;
         let start_layer = info.shard_range.map_or(0, |range| range.0);
         if start_layer % block_size != 0 {
             bail!("{architecture} shard starts at L{start_layer}, not a residual-block boundary ({block_size})");
         }
         if let Some((start, end)) = info.shard_range {
-            let range_layers = end.checked_sub(start).and_then(|range| range.checked_add(1));
+            let range_layers = end
+                .checked_sub(start)
+                .and_then(|range| range.checked_add(1));
             if range_layers != Some(local_layers) {
                 bail!("{architecture} shard metadata L{start}-{end} disagrees with {local_layers} local layers");
             }
         }
-        let total_layers = info.original_block_count.or(info.block_count).unwrap_or(local_layers);
+        let total_layers = info
+            .original_block_count
+            .or(info.block_count)
+            .unwrap_or(local_layers);
         let source_end = start_layer
             .checked_add(local_layers)
             .ok_or_else(|| anyhow::anyhow!("{architecture} shard layer range overflows u32"))?;
@@ -462,7 +469,10 @@ pub(super) fn choose_mtp_fit_mode(
 /// or a fit that found nothing). Without a plan to protect, MTP goes to host
 /// memory - unless the deployment placed it in VRAM, which is then honored: the
 /// load still falls back to RAM if the VRAM context really fails.
-pub(super) fn mtp_mode_without_gpu_fit(requested: MtpFitMode, placement: crate::MtpPlacement) -> MtpFitMode {
+pub(super) fn mtp_mode_without_gpu_fit(
+    requested: MtpFitMode,
+    placement: crate::MtpPlacement,
+) -> MtpFitMode {
     match requested {
         MtpFitMode::Disabled => MtpFitMode::Disabled,
         MtpFitMode::Vram if placement == crate::MtpPlacement::Vram => MtpFitMode::Vram,
@@ -1154,13 +1164,20 @@ mod fit_memory_margin_tests {
         let mut plan = empty_fit_plan(&cfg_for_fit_plan());
         assert!(!plan_keeps_experts_in_host(&plan));
         plan.tensor_buft_overrides = vec![
-            sys::llama_model_tensor_buft_override { pattern: c"blk\\.3\\.ffn_(up|down|gate_up|gate)_(ch|)exps".as_ptr(), buft: ptr::null_mut() },
-            sys::llama_model_tensor_buft_override { pattern: ptr::null(), buft: ptr::null_mut() },
+            sys::llama_model_tensor_buft_override {
+                pattern: c"blk\\.3\\.ffn_(up|down|gate_up|gate)_(ch|)exps".as_ptr(),
+                buft: ptr::null_mut(),
+            },
+            sys::llama_model_tensor_buft_override {
+                pattern: ptr::null(),
+                buft: ptr::null_mut(),
+            },
         ];
         assert!(plan_keeps_experts_in_host(&plan));
-        plan.tensor_buft_overrides = vec![
-            sys::llama_model_tensor_buft_override { pattern: c"blk\\.3\\.attn_q".as_ptr(), buft: ptr::null_mut() },
-        ];
+        plan.tensor_buft_overrides = vec![sys::llama_model_tensor_buft_override {
+            pattern: c"blk\\.3\\.attn_q".as_ptr(),
+            buft: ptr::null_mut(),
+        }];
         assert!(!plan_keeps_experts_in_host(&plan));
     }
 
@@ -1168,10 +1185,22 @@ mod fit_memory_margin_tests {
     #[test]
     fn mtp_placed_in_vram_is_honored_without_a_gpu_fit() {
         use crate::MtpPlacement;
-        assert_eq!(mtp_mode_without_gpu_fit(MtpFitMode::Vram, MtpPlacement::Vram), MtpFitMode::Vram);
-        assert_eq!(mtp_mode_without_gpu_fit(MtpFitMode::Vram, MtpPlacement::Auto), MtpFitMode::Ram);
-        assert_eq!(mtp_mode_without_gpu_fit(MtpFitMode::Ram, MtpPlacement::Ram), MtpFitMode::Ram);
-        assert_eq!(mtp_mode_without_gpu_fit(MtpFitMode::Disabled, MtpPlacement::Vram), MtpFitMode::Disabled);
+        assert_eq!(
+            mtp_mode_without_gpu_fit(MtpFitMode::Vram, MtpPlacement::Vram),
+            MtpFitMode::Vram
+        );
+        assert_eq!(
+            mtp_mode_without_gpu_fit(MtpFitMode::Vram, MtpPlacement::Auto),
+            MtpFitMode::Ram
+        );
+        assert_eq!(
+            mtp_mode_without_gpu_fit(MtpFitMode::Ram, MtpPlacement::Ram),
+            MtpFitMode::Ram
+        );
+        assert_eq!(
+            mtp_mode_without_gpu_fit(MtpFitMode::Disabled, MtpPlacement::Vram),
+            MtpFitMode::Disabled
+        );
     }
 
     /// A cache that does not fit is halved until it does, then turned off.
@@ -1328,7 +1357,11 @@ pub(super) const MOE_EXPERTS_PATTERN: &std::ffi::CStr = c"\\.ffn_(up|down|gate|g
 /// experts of one token).
 pub(super) fn moe_cache_retry_mib(mib: u32) -> u32 {
     let half = mib / 2;
-    if half < 512 { 0 } else { half }
+    if half < 512 {
+        0
+    } else {
+        half
+    }
 }
 
 /// The cache size llama.cpp takes in bytes, from the deployment's MiB. It is
@@ -2106,14 +2139,19 @@ mod device_pick_tests {
     use crate::sysmon::GpuVendor;
 
     fn devices(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(b, d)| (b.to_string(), d.to_string())).collect()
+        list.iter()
+            .map(|(b, d)| (b.to_string(), d.to_string()))
+            .collect()
     }
 
     /// Two NVIDIA cards: the second one alone is CUDA1, whatever else is there.
     #[test]
     fn the_second_nvidia_card_is_picked_by_its_ordinal() {
         let found = devices(&[("CUDA", "RTX 5060 Ti"), ("CUDA", "RTX 5060 Ti")]);
-        assert_eq!(picked_device_indices(&found, &[(GpuVendor::Nvidia, 1)]), vec![1]);
+        assert_eq!(
+            picked_device_indices(&found, &[(GpuVendor::Nvidia, 1)]),
+            vec![1]
+        );
         assert_eq!(
             picked_device_indices(&found, &[(GpuVendor::Nvidia, 0), (GpuVendor::Nvidia, 1)]),
             vec![0, 1]
@@ -2129,8 +2167,14 @@ mod device_pick_tests {
             ("Vulkan", "NVIDIA GeForce RTX 5060 Ti"),
             ("Vulkan", "AMD Radeon RX 7800 XT"),
         ]);
-        assert_eq!(picked_device_indices(&found, &[(GpuVendor::Amd, 0)]), vec![2]);
-        assert_eq!(picked_device_indices(&found, &[(GpuVendor::Nvidia, 0)]), vec![0]);
+        assert_eq!(
+            picked_device_indices(&found, &[(GpuVendor::Amd, 0)]),
+            vec![2]
+        );
+        assert_eq!(
+            picked_device_indices(&found, &[(GpuVendor::Nvidia, 0)]),
+            vec![0]
+        );
         assert!(picked_device_indices(&found, &[]).is_empty());
     }
 }
@@ -2180,27 +2224,15 @@ mod residual_layout_tests {
 
     #[test]
     fn loop_capture_slots_select_only_the_final_pass() {
-        let core = ResidualLayout::from_info(&info(
-            "inkling2_loop",
-            6,
-            12,
-            24,
-            Some((0, 12, 2)),
-        ))
-        .unwrap()
-        .unwrap();
+        let core = ResidualLayout::from_info(&info("inkling2_loop", 6, 12, 24, Some((0, 12, 2))))
+            .unwrap()
+            .unwrap();
         assert_eq!(core.input_streams(), 2);
         assert_eq!(core.block_input_lids(), vec![12, 18]);
 
-        let prefix = ResidualLayout::from_info(&info(
-            "inkling2_loop",
-            0,
-            6,
-            24,
-            Some((0, 0, 1)),
-        ))
-        .unwrap()
-        .unwrap();
+        let prefix = ResidualLayout::from_info(&info("inkling2_loop", 0, 6, 24, Some((0, 0, 1))))
+            .unwrap()
+            .unwrap();
         assert_eq!(prefix.block_input_lids(), vec![0]);
     }
 }
