@@ -4,7 +4,7 @@ pub(super) fn model_metadata_string(model: *const sys::llama_model, key: &str) -
     let key = CString::new(key).ok()?;
     let mut buf = vec![0u8; 32768];
     let n = unsafe {
-        sys::llama_model_meta_val_str(model, key.as_ptr(), buf.as_mut_ptr() as *mut i8, buf.len())
+        sys::llama_model_meta_val_str(model, key.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
     };
     if n <= 0 {
         return None;
