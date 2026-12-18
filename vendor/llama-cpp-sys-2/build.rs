@@ -1502,6 +1502,32 @@ fn main() {
                 target_is_windows,
             ))
             .compile("mtmd_sha256");
+
+        // mtmd-helper decodes images with the vendored Wuffs (vendor::wuffs in CMake).
+        let wuffs_dir = llama_src.join("vendor/wuffs");
+        if wuffs_dir.join("wuffs-image.c").exists() {
+            println!(
+                "cargo:rerun-if-changed={}",
+                wuffs_dir.join("wuffs-image.c").display()
+            );
+            let mut wuffs_build = cc::Build::new();
+            wuffs_build
+                .include(build_tool_path(&wuffs_dir, target_is_windows))
+                .file(build_tool_path(
+                    &wuffs_dir.join("wuffs-image.c"),
+                    target_is_windows,
+                ))
+                .file(build_tool_path(
+                    &wuffs_dir.join("wuffs-v0.4-impl.c"),
+                    target_is_windows,
+                ))
+                .pic(true)
+                .warnings(false);
+            if !matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc)) {
+                wuffs_build.flag("-std=c11").flag("-w");
+            }
+            wuffs_build.compile("mtmd_wuffs");
+        }
     }
 
     // Search paths
